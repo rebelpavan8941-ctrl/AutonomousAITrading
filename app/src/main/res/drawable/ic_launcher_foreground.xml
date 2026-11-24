@@ -1,0 +1,74 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Hexagonal AI Core Ring -->
+    <path
+        android:strokeColor="#00D09C"
+        android:strokeAlpha="0.35"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M54,24 L79,38.5 L79,69.5 L54,84 L29,69.5 L29,38.5 Z" />
+
+    <!-- Left Candlestick (Slate/Emerald) -->
+    <path
+        android:strokeColor="#00D09C"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M39,45 L39,69" />
+    <path
+        android:fillColor="#19262D"
+        android:strokeColor="#00D09C"
+        android:strokeWidth="2"
+        android:pathData="M36,51h6v12h-6z" />
+
+    <!-- Center Candlestick -->
+    <path
+        android:strokeColor="#00D09C"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M54,39 L54,65" />
+    <path
+        android:fillColor="#00D09C"
+        android:pathData="M51,44h6v14h-6z" />
+
+    <!-- Right Breakout Candlestick -->
+    <path
+        android:strokeColor="#F1F5F9"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M69,33 L69,58" />
+    <path
+        android:fillColor="#00D09C"
+        android:pathData="M66,38h6v14h-6z" />
+
+    <!-- Rising AI Signal Trajectory Line & Arrow -->
+    <path
+        android:strokeColor="#F1F5F9"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M34,68 L48,57 L58,61 L74,36" />
+
+    <!-- Arrowhead -->
+    <path
+        android:strokeColor="#F1F5F9"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M67,36 L74,36 L74,43" />
+
+    <!-- AI Neural Nodes -->
+    <path
+        android:fillColor="#00D09C"
+        android:pathData="M34,68m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path
+        android:fillColor="#00D09C"
+        android:pathData="M48,57m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path
+        android:fillColor="#FFB703"
+        android:pathData="M58,61m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+</vector>
