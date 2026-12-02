@@ -53,7 +53,13 @@ private enum class BottomTab(val route: String, val label: String, val icon: Ima
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState); try { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(applicationContext).bootstrapAiCopilotIfNeeded() } catch (_: Throwable) {}
+        super.onCreate(savedInstanceState)
+        com.autonomous.aitrading.security.DeviceAccessManager.enforceSixDayInactivityAutoLogout(this)
+        try {
+            com.autonomous.aitrading.security.SecurityHardeningManager.applyWindowLeakageProtection(this)
+            com.autonomous.aitrading.security.SecurityHardeningManager.auditAndEnforce(applicationContext)
+        } catch (_: Throwable) {}
+        try { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(applicationContext).bootstrapAiCopilotIfNeeded() } catch (_: Throwable) {}
         listOf(
             java.io.File(filesDir, "ml_models/PAPER/UNIFIED_PORTFOLIO_MASTER.json"),
             java.io.File(filesDir, "ml_models/LIVE/UNIFIED_PORTFOLIO_MASTER.json"),
@@ -86,9 +92,37 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AutonomousTradingAppShell() {
     var reportResetPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var layer1LearnedPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val bridge = remember { BotRuntimeBridge.getInstance(context) }
+
+    var isUserLoggedInState by remember {
+        mutableStateOf(
+            com.autonomous.aitrading.BuildConfig.IS_ADMIN_APK ||
+                com.autonomous.aitrading.security.DeviceAccessManager.isUserLoggedIn(context)
+        )
+    }
+
+    val globalServerDownMsg by com.autonomous.aitrading.security.DeviceAccessManager.serverDownPopupMessage.collectAsState()
+    if (isUserLoggedInState && globalServerDownMsg != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { com.autonomous.aitrading.security.DeviceAccessManager.dismissServerDownPopup() },
+            title = { androidx.compose.material3.Text("Server Connection Alert", fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold) },
+            text = {
+                androidx.compose.material3.Text(
+                    "${globalServerDownMsg}\n\nDetails have been recorded in Settings -> Error Logs."
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { com.autonomous.aitrading.security.DeviceAccessManager.dismissServerDownPopup() }
+                ) {
+                    androidx.compose.material3.Text("OK")
+                }
+            }
+        )
+    }
 
     val navController = rememberNavController()
     var uiState by remember {
@@ -105,8 +139,17 @@ private fun AutonomousTradingAppShell() {
                         bybitApiKey = bridge.getApiKey(AccountMode.LIVE),
                         bybitApiSecret = bridge.getApiSecret(AccountMode.LIVE)
                     ),
-                    paperGithubConfig = bridge.getGitHubConfig(AccountMode.PAPER),
-                    liveGithubConfig = bridge.getGitHubConfig(AccountMode.LIVE),
+                    googleDriveConfig = com.autonomous.aitrading.sync.GoogleDriveSyncManager(context).loadConfig(),
+                    paperGithubConfig = bridge.getGitHubConfig(AccountMode.PAPER).let { cfg ->
+                        if (isUserLoggedInState && com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context) && !com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(context)) {
+                            cfg.copy(lastSyncedStatus = "Using dummy code \u2022 sync real codes via GitHub")
+                        } else cfg
+                    },
+                    liveGithubConfig = bridge.getGitHubConfig(AccountMode.LIVE).let { cfg ->
+                        if (isUserLoggedInState && com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context) && !com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(context)) {
+                            cfg.copy(lastSyncedStatus = "Using dummy code \u2022 sync real codes via GitHub")
+                        } else cfg
+                    },
                     paperCoins = bridge.loadPaperCoins(initial.paperCoins),
                     strategies = bridge.loadPaperStrategies(initial.strategies),
                     paperModelVersion = bridge.getImportedModelTag(AccountMode.PAPER) ?: initial.paperModelVersion,
@@ -117,6 +160,8 @@ private fun AutonomousTradingAppShell() {
             }
         )
     }
+
+
 
     suspend fun syncAllLiveAccountData() {
         val liveKey = bridge.getApiKey(AccountMode.LIVE)
@@ -154,7 +199,260 @@ private fun AutonomousTradingAppShell() {
     }
 
     // Auto-sync Live account, restore background running engine state & check Paper auto-retrain schedule on launch
+    LaunchedEffect(bridge) {
+        bridge.paperStrategiesFlow.collect { latestStrats ->
+            if (latestStrats.isNotEmpty()) {
+                uiState = uiState.copy(strategies = latestStrats)
+            }
+        }
+    }
+
+    fun parsePeriodSummariesToAttributions(
+        periodObj: org.json.JSONObject?,
+        fallbackClosedArr: org.json.JSONArray?,
+        isSimulatedSeries: Boolean = false
+    ): List<com.autonomous.aitrading.model.CoinAttributionUi> {
+        val periods = listOf("Weekly", "Monthly", "Yearly", "Overall")
+        if (periodObj != null) {
+            val out = mutableListOf<com.autonomous.aitrading.model.CoinAttributionUi>()
+            for (period in periods) {
+                val arr = periodObj.optJSONArray(period) ?: continue
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val sym = obj.optString("symbol", "").ifBlank { continue }
+                    val wins = obj.optInt("wins", 0)
+                    val losses = obj.optInt("losses", 0)
+                    val trades = obj.optInt("trades", wins + losses)
+                    if (trades <= 0) continue
+                    val wr = if (obj.has("win_rate_pct")) obj.optDouble("win_rate_pct", 0.0) else (wins * 100.0 / trades)
+                    val pnl = if (obj.has("realized_pnl")) obj.optDouble("realized_pnl", 0.0) else obj.optDouble("pnl", 0.0)
+                    out.add(
+                        com.autonomous.aitrading.model.CoinAttributionUi(
+                            symbol = sym,
+                            account = AccountMode.LIVE,
+                            timeframe = period,
+                            trades = trades,
+                            winRatePct = wr,
+                            realizedPnl = pnl,
+                            qualifiedForLive = true,
+                            isSimulated = isSimulatedSeries || obj.optBoolean("is_simulated", false)
+                        )
+                    )
+                }
+            }
+            return out
+        }
+        if (fallbackClosedArr == null || fallbackClosedArr.length() == 0) return emptyList()
+        val out = mutableListOf<com.autonomous.aitrading.model.CoinAttributionUi>()
+        for (i in 0 until fallbackClosedArr.length()) {
+            val obj = fallbackClosedArr.optJSONObject(i) ?: continue
+            val sym = obj.optString("symbol", "").ifBlank { continue }
+            val wins = obj.optInt("wins", 0)
+            val losses = obj.optInt("losses", 0)
+            val trades = obj.optInt("trades", wins + losses)
+            if (trades <= 0) continue
+            val wr = if (obj.has("win_rate_pct")) obj.optDouble("win_rate_pct", 0.0) else (wins * 100.0 / trades)
+            val pnl = if (obj.has("realized_pnl")) obj.optDouble("realized_pnl", 0.0) else obj.optDouble("pnl", 0.0)
+            out.add(
+                com.autonomous.aitrading.model.CoinAttributionUi(
+                    symbol = sym,
+                    account = AccountMode.LIVE,
+                    timeframe = "Overall",
+                    trades = trades,
+                    winRatePct = wr,
+                    realizedPnl = pnl,
+                    qualifiedForLive = true,
+                    isSimulated = isSimulatedSeries || obj.optBoolean("is_simulated", false)
+                )
+            )
+        }
+        return out
+    }
+
+    fun cacheLivePeriodSummariesJson(periodObj: org.json.JSONObject?, closedArr: org.json.JSONArray?) {
+        try {
+            val ed = context.getSharedPreferences("autonomous_reports_cache", android.content.Context.MODE_PRIVATE).edit()
+            if (periodObj != null) {
+                ed.putString("cached_live_period_summaries", periodObj.toString())
+                ed.putLong("cached_live_period_updated_ms", System.currentTimeMillis())
+            }
+            if (closedArr != null) {
+                ed.putString("cached_live_closed_summary", closedArr.toString())
+                ed.putLong("cached_live_period_updated_ms", System.currentTimeMillis())
+            }
+            ed.apply()
+        } catch (_: Throwable) {}
+    }
+
+    suspend fun loadInstantCachedLiveAttributions(): List<com.autonomous.aitrading.model.CoinAttributionUi> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val histFile = java.io.File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_reports_history.json")
+                if (histFile.exists()) {
+                    val root = org.json.JSONObject(histFile.readText(Charsets.UTF_8))
+                    val arr = root.optJSONArray("trades")
+                    if (arr != null && arr.length() > 0) {
+                        val cutoffs = bridge.getPeriodResetTimestampsMs()
+                        val out = mutableListOf<com.autonomous.aitrading.model.CoinAttributionUi>()
+                        for ((periodName, minTs) in cutoffs) {
+                            val symStats = linkedMapOf<String, Triple<Int, Int, Double>>()
+                            for (i in 0 until arr.length()) {
+                                val t = arr.optJSONObject(i) ?: continue
+                                if (t.optBoolean("virtual", false)) continue
+                                val closedAt = t.optLong("closed_at_ms", 0L)
+                                if (minTs > 0L && (closedAt <= 0L || closedAt < minTs)) continue
+                                val sym = t.optString("symbol", "").ifBlank { continue }
+                                val pnl = t.optDouble("net_pnl", 0.0)
+                                val cur = symStats[sym] ?: Triple(0, 0, 0.0)
+                                symStats[sym] = Triple(cur.first + 1, cur.second + (if (pnl >= 0.0) 1 else 0), cur.third + pnl)
+                            }
+                            for ((sym, st) in symStats) {
+                                val wr = if (st.first > 0) (st.second * 100.0 / st.first) else 0.0
+                                out.add(
+                                    com.autonomous.aitrading.model.CoinAttributionUi(
+                                        symbol = sym,
+                                        account = AccountMode.LIVE,
+                                        timeframe = periodName,
+                                        trades = st.first,
+                                        winRatePct = wr,
+                                        realizedPnl = st.third,
+                                        qualifiedForLive = true
+                                    )
+                                )
+                            }
+                        }
+                        return@withContext out
+                    }
+                }
+                val simAttrs = parsePeriodSummariesToAttributions(bridge.buildSimulatedPeriodSummariesJson(), null, isSimulatedSeries = true)
+                val sp = context.getSharedPreferences("autonomous_reports_cache", android.content.Context.MODE_PRIVATE)
+                val cachedPeriodStr = sp.getString("cached_live_period_summaries", null)
+                val realAttrs = if (!cachedPeriodStr.isNullOrBlank()) {
+                    parsePeriodSummariesToAttributions(org.json.JSONObject(cachedPeriodStr), null, isSimulatedSeries = false)
+                } else emptyList()
+                realAttrs + simAttrs
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+    // Auto-detect reinstall & restore settings/reports + sync remote Admin security policy
+    LaunchedEffect(context) {
+        val restoredNotice = com.autonomous.aitrading.sync.ReinstallVaultManager.autoDetectAndRestoreIfFreshInstall(context)
+        if (!restoredNotice.isNullOrBlank()) {
+            uiState = uiState.copy(
+                paperState = bridge.loadFullAccountConfig(AccountMode.PAPER, uiState.paperState).copy(
+                    bybitEndpoint = bridge.getEndpoint(AccountMode.PAPER),
+                    bybitApiKey = bridge.getApiKey(AccountMode.PAPER),
+                    bybitApiSecret = bridge.getApiSecret(AccountMode.PAPER)
+                ),
+                liveState = bridge.loadFullAccountConfig(AccountMode.LIVE, uiState.liveState).copy(
+                    bybitEndpoint = bridge.getEndpoint(AccountMode.LIVE),
+                    bybitApiKey = bridge.getApiKey(AccountMode.LIVE),
+                    bybitApiSecret = bridge.getApiSecret(AccountMode.LIVE)
+                ),
+                paperCoins = bridge.loadPaperCoins(uiState.paperCoins),
+                paperGithubConfig = bridge.getGitHubConfig(AccountMode.PAPER),
+                liveGithubConfig = bridge.getGitHubConfig(AccountMode.LIVE),
+                attributions = loadInstantCachedLiveAttributions()
+            )
+            com.autonomous.aitrading.security.DeviceAccessManager.enforceSixDayInactivityAutoLogout(context)
+            isUserLoggedInState = com.autonomous.aitrading.BuildConfig.IS_ADMIN_APK ||
+                com.autonomous.aitrading.security.DeviceAccessManager.isUserLoggedIn(context)
+            val savedMail = com.autonomous.aitrading.security.DeviceAccessManager.getSavedUserEmail(context)
+            if (savedMail.isNotBlank()) {
+                val gCfg = uiState.googleDriveConfig.copy(connectedEmail = savedMail, isConnected = true)
+                com.autonomous.aitrading.sync.GoogleDriveSyncManager(context).saveConfig(gCfg)
+                uiState = uiState.copy(googleDriveConfig = gCfg)
+            }
+            layer1LearnedPopup = "Auto-Restored Settings & Reports" to restoredNotice
+        }
+        val audit = com.autonomous.aitrading.security.SecurityHardeningManager.auditAndEnforce(context)
+        val curMonthProfitUsdt = uiState.attributions
+            .filter { it.account == AccountMode.LIVE && !it.isSimulated && it.timeframe.equals("Monthly", ignoreCase = true) }
+            .sumOf { it.realizedPnl }
+        com.autonomous.aitrading.security.SecurityHardeningManager.syncTelemetryAndPolicy(
+            context = context,
+            activeAccount = uiState.activeAccount.name,
+            activeCoinsCount = uiState.liveTrainedCoins.size,
+            walletBalanceUsdt = uiState.liveState.walletBalance,
+            currentEquityUsdt = uiState.liveState.totalEquity,
+            monthlyProfitUsdt = curMonthProfitUsdt,
+            threats = audit.threats
+        )
+        // Continuous 30-second background auto-sync so existing users automatically report live balance,
+        // 1-month profit, and auto-fetch Admin subscription price, UPI QR, security policy & chat updates
+        while (true) {
+            kotlinx.coroutines.delay(30_000L)
+            try {
+                val loopAudit = com.autonomous.aitrading.security.SecurityHardeningManager.auditAndEnforce(context)
+                val loopMonthProfit = uiState.attributions
+                    .filter { it.account == AccountMode.LIVE && !it.isSimulated && it.timeframe.equals("Monthly", ignoreCase = true) }
+                    .sumOf { it.realizedPnl }
+                com.autonomous.aitrading.security.SecurityHardeningManager.syncTelemetryAndPolicy(
+                    context = context,
+                    activeAccount = uiState.activeAccount.name,
+                    activeCoinsCount = uiState.liveTrainedCoins.size,
+                    walletBalanceUsdt = uiState.liveState.walletBalance,
+                    currentEquityUsdt = uiState.liveState.totalEquity,
+                    monthlyProfitUsdt = loopMonthProfit,
+                    threats = loopAudit.threats
+                )
+                if (com.autonomous.aitrading.security.DeviceAccessManager.hasPendingUpiVerifications(context)) {
+                    val flushed = com.autonomous.aitrading.security.DeviceAccessManager.flushPendingUpiVerifications(context)
+                    if (flushed) {
+                        val pCur = bridge.getGitHubConfig(AccountMode.PAPER)
+                        val lCur = bridge.getGitHubConfig(AccountMode.LIVE)
+                        bridge.saveGitHubConfig(AccountMode.PAPER, BotRuntimeBridge.FIXED_GITHUB_REPO_URL, pCur.branch.ifBlank { "main" }, pCur.secretKey, "Auto-Connected after Server Recovery")
+                        bridge.saveGitHubConfig(AccountMode.LIVE, BotRuntimeBridge.FIXED_GITHUB_REPO_URL, lCur.branch.ifBlank { "main" }, lCur.secretKey, "Auto-Connected after Server Recovery")
+                        uiState = uiState.copy(
+                            paperGithubConfig = bridge.getGitHubConfig(AccountMode.PAPER),
+                            liveGithubConfig = bridge.getGitHubConfig(AccountMode.LIVE)
+                        )
+                    }
+                }
+                com.autonomous.aitrading.security.DeviceAccessManager.refreshSubscriptionAndPaymentState(context)
+                val curPol = com.autonomous.aitrading.security.SecurityHardeningManager.getCurrentPolicy(context)
+                if (curPol.globalMaintenanceLock) {
+                    if (BotForegroundService.isRunning.value) {
+                        BotForegroundService.stop(context)
+                        BotForegroundService.sendAlertNotification(
+                            context,
+                            9988,
+                            "Server Maintenance • Trading Paused",
+                            curPol.maintenanceMessage
+                        )
+                    }
+                }
+                (context as? android.app.Activity)?.let {
+                    com.autonomous.aitrading.security.SecurityHardeningManager.applyWindowLeakageProtection(it)
+                }
+            } catch (_: Throwable) {}
+        }
+        (context as? android.app.Activity)?.let {
+            com.autonomous.aitrading.security.SecurityHardeningManager.applyWindowLeakageProtection(it)
+        }
+    }
+
+    // Auto-save encrypted snapshot whenever settings, coins, strategies, or reports change
+    LaunchedEffect(
+        uiState.paperState,
+        uiState.liveState,
+        uiState.paperCoins,
+        uiState.liveTrainedCoins,
+        uiState.attributions,
+        uiState.paperGithubConfig,
+        uiState.liveGithubConfig,
+        uiState.selectedTimeframe
+    ) {
+        com.autonomous.aitrading.sync.ReinstallVaultManager.scheduleAutoSave(context)
+    }
+
     LaunchedEffect(Unit) {
+        val instantAttrs = loadInstantCachedLiveAttributions()
+        if (instantAttrs.isNotEmpty()) {
+            uiState = uiState.copy(attributions = instantAttrs)
+        }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             if (androidx.core.content.ContextCompat.checkSelfPermission(
                     context,
@@ -176,17 +474,24 @@ private fun AutonomousTradingAppShell() {
                 uiState.copy(paperState = uiState.paperState.copy(engineStatus = EngineStatus.RUNNING))
             }
         }
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try { com.autonomous.aitrading.bridge.PythonBotExecutor.ensureStarted(context) } catch (_: Throwable) {}
+        }
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val rankedOnLaunch = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
+            val auditedStrategies = bridge.evaluateActiveStrategiesHealth(bridge.loadPaperStrategies(uiState.strategies))
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                uiState = uiState.copy(
+                    onlineStrategyCatalog = if (rankedOnLaunch.isNotEmpty()) rankedOnLaunch else uiState.onlineStrategyCatalog,
+                    strategies = auditedStrategies
+                )
+            }
+        }
         syncAllLiveAccountData()
         val scheduledResetPopup = bridge.checkAndApplyScheduledIstReportResets(uiState.attributions)
         if (scheduledResetPopup != null) {
             reportResetPopup = scheduledResetPopup
         }
-        val rankedOnLaunch = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
-        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(uiState.strategies)
-        uiState = uiState.copy(
-            onlineStrategyCatalog = if (rankedOnLaunch.isNotEmpty()) rankedOnLaunch else uiState.onlineStrategyCatalog,
-            strategies = auditedStrategies
-        )
         val intervalMs = uiState.paperState.autoRetrainDays.coerceAtLeast(1) * 24L * 60L * 60L * 1000L
         val lastTrainMs = bridge.getLastPaperTrainTimestampMs()
         if (lastTrainMs > 0L && (System.currentTimeMillis() - lastTrainMs) >= intervalMs && uiState.paperCoins.isNotEmpty()) {
@@ -243,38 +548,16 @@ private fun AutonomousTradingAppShell() {
         }
     }
 
-    fun parseLiveClosedSummaryToAttributions(closedArr: org.json.JSONArray?): List<com.autonomous.aitrading.model.CoinAttributionUi> {
-        if (closedArr == null || closedArr.length() == 0) return emptyList()
-        val periods = listOf("Weekly", "Monthly", "Yearly", "Overall")
-        val out = mutableListOf<com.autonomous.aitrading.model.CoinAttributionUi>()
-        for (i in 0 until closedArr.length()) {
-            val obj = closedArr.optJSONObject(i) ?: continue
-            val sym = obj.optString("symbol", "").ifBlank { continue }
-            val wins = obj.optInt("wins", 0)
-            val losses = obj.optInt("losses", 0)
-            val trades = obj.optInt("trades", wins + losses)
-            val wr = if (obj.has("win_rate_pct")) obj.optDouble("win_rate_pct", 0.0) else if (trades > 0) (wins * 100.0 / trades) else 0.0
-            val pnl = if (obj.has("realized_pnl")) obj.optDouble("realized_pnl", 0.0) else obj.optDouble("pnl", 0.0)
-            for (period in periods) {
-                out.add(
-                    com.autonomous.aitrading.model.CoinAttributionUi(
-                        symbol = sym,
-                        account = AccountMode.LIVE,
-                        timeframe = period,
-                        trades = trades,
-                        winRatePct = wr,
-                        realizedPnl = pnl,
-                        qualifiedForLive = true
-                    )
-                )
-            }
-        }
-        return out
-    }
-
     // Auto-sync Live Wallet Balance, Equity & Open Positions from Bybit every 10 seconds
-    LaunchedEffect(uiState.activeAccount) {
-        while (uiState.activeAccount == AccountMode.LIVE) {
+    var isAppInForeground by remember { mutableStateOf(true) }
+    LaunchedEffect(uiState.activeAccount, isAppInForeground) {
+        var didInitialLiveSync = false
+        while (uiState.activeAccount == AccountMode.LIVE && isAppInForeground) {
+            if (didInitialLiveSync && BotForegroundService.isRunning.value && BotForegroundService.latestTickResult.value != null) {
+                kotlinx.coroutines.delay(15_000L)
+                continue
+            }
+            didInitialLiveSync = true
             val snap = bridge.syncLiveAccountSnapshot()
             if (snap.optBoolean("ok", false)) {
                 val liveEq = snap.optDouble("total_equity", 0.0)
@@ -306,12 +589,41 @@ private fun AutonomousTradingAppShell() {
                                 qty = obj.optDouble("qty", 0.0),
                                 margin = obj.optDouble("margin", 0.0),
                                 stopLoss = obj.optDouble("stop_loss", 0.0),
-                                takeProfit = obj.optDouble("take_profit", 0.0)
+                                takeProfit = obj.optDouble("take_profit", 0.0),
+                                isSimulated = obj.optBoolean("is_simulated", false)
                             )
                         )
                     }
                 }
-                val liveAttrs = parseLiveClosedSummaryToAttributions(snap.optJSONArray("closed_summary"))
+                snap.optJSONObject("layer1_learning_event")?.let { ev ->
+                    val evId = ev.optString("id", "")
+                    val evTitle = ev.optString("title", "Layer 1 Self-Learning Update")
+                    val evMsg = ev.optString("message", "")
+                    if (evId.isNotBlank() && evMsg.isNotBlank()) {
+                        val sp = context.getSharedPreferences("autonomous_ai_prefs", android.content.Context.MODE_PRIVATE)
+                        if (sp.getString("last_seen_l1_learning_id", "") != evId) {
+                            sp.edit().putString("last_seen_l1_learning_id", evId).apply()
+                            layer1LearnedPopup = evTitle to evMsg
+                        }
+                    }
+                }
+                val schedPopup = bridge.checkAndApplyScheduledIstReportResets(uiState.attributions)
+                if (schedPopup != null && reportResetPopup == null) {
+                    reportResetPopup = schedPopup
+                }
+                val periodObjSnap = snap.optJSONObject("period_summaries")
+                val closedArrSnap = snap.optJSONArray("closed_summary")
+                cacheLivePeriodSummariesJson(periodObjSnap, closedArrSnap)
+                val simAttrsSnap = parsePeriodSummariesToAttributions(
+                    snap.optJSONObject("simulated_period_summaries") ?: bridge.buildSimulatedPeriodSummariesJson(),
+                    null,
+                    isSimulatedSeries = true
+                )
+                val liveAttrs = if (periodObjSnap != null || closedArrSnap != null) {
+                    parsePeriodSummariesToAttributions(periodObjSnap, closedArrSnap, isSimulatedSeries = false) + simAttrsSnap
+                } else {
+                    loadInstantCachedLiveAttributions()
+                }
                 val snapSignals = mutableListOf<MlSignalCandidateUi>()
                 val sArr = snap.optJSONArray("signals")
                 if (sArr != null) {
@@ -327,17 +639,26 @@ private fun AutonomousTradingAppShell() {
                         )
                     }
                 }
-                uiState = uiState.copy(
-                    liveState = uiState.liveState.copy(
-                        totalEquity = if (liveEq > 0.0) liveEq else uiState.liveState.totalEquity,
-                        walletBalance = if (liveBal > 0.0) liveBal else uiState.liveState.walletBalance,
-                        unrealizedPnl = liveUnreal,
-                        apiLatencyMs = liveLat
-                    ),
-                    openPositions = livePosList,
-                    mlRadarCandidates = if (snapSignals.isNotEmpty()) snapSignals else uiState.mlRadarCandidates,
-                    attributions = liveAttrs
+                val nextLiveState = uiState.liveState.copy(
+                    totalEquity = if (liveEq > 0.0) liveEq else uiState.liveState.totalEquity,
+                    walletBalance = if (liveBal > 0.0) liveBal else uiState.liveState.walletBalance,
+                    unrealizedPnl = liveUnreal,
+                    apiLatencyMs = liveLat
                 )
+                val nextSignals = if (snapSignals.isNotEmpty()) snapSignals else uiState.mlRadarCandidates
+                if (
+                    nextLiveState != uiState.liveState ||
+                    livePosList != uiState.openPositions ||
+                    nextSignals != uiState.mlRadarCandidates ||
+                    liveAttrs != uiState.attributions
+                ) {
+                    uiState = uiState.copy(
+                        liveState = nextLiveState,
+                        openPositions = livePosList,
+                        mlRadarCandidates = nextSignals,
+                        attributions = liveAttrs
+                    )
+                }
             }
             kotlinx.coroutines.delay(15_000L)
         }
@@ -383,7 +704,8 @@ private fun AutonomousTradingAppShell() {
                             qty = obj.optDouble("qty", 0.0),
                             margin = obj.optDouble("margin", 0.0),
                             stopLoss = obj.optDouble("stop_loss", 0.0),
-                            takeProfit = obj.optDouble("take_profit", 0.0)
+                            takeProfit = obj.optDouble("take_profit", 0.0),
+                            isSimulated = obj.optBoolean("is_simulated", false)
                         )
                     )
                 }
@@ -419,14 +741,29 @@ private fun AutonomousTradingAppShell() {
                     mlRadarCandidates = if (parsedSignals.isNotEmpty()) parsedSignals else uiState.mlRadarCandidates
                 )
             } else {
-                val tickLiveAttrs = parseLiveClosedSummaryToAttributions(tick.optJSONArray("closed_summary"))
+                val tickRealAttrs = parsePeriodSummariesToAttributions(null, tick.optJSONArray("closed_summary"), isSimulatedSeries = false)
+                val tickSimAttrs = parsePeriodSummariesToAttributions(
+                    tick.optJSONObject("simulated_period_summaries") ?: bridge.buildSimulatedPeriodSummariesJson(),
+                    null,
+                    isSimulatedSeries = true
+                )
+                val baseRealAttrs = if (tickRealAttrs.isNotEmpty()) {
+                    try { cacheLivePeriodSummariesJson(null, tick.optJSONArray("closed_summary")) } catch (_: Throwable) {}
+                    tickRealAttrs
+                } else {
+                    uiState.attributions.filter { !it.isSimulated }
+                }
                 uiState.copy(
                     liveState = uiState.liveState.copy(
+                        totalEquity = if (totalEq > 0.0) totalEq else uiState.liveState.totalEquity,
+                        walletBalance = if (walletBal > 0.0) walletBal else uiState.liveState.walletBalance,
+                        unrealizedPnl = unrealPnl,
                         apiLatencyMs = latency,
                         dailyDrawdownPct = tickDailyDd
                     ),
+                    openPositions = parsedPositions,
                     mlRadarCandidates = if (parsedSignals.isNotEmpty()) parsedSignals else uiState.mlRadarCandidates,
-                    attributions = if (tickLiveAttrs.isNotEmpty()) tickLiveAttrs else uiState.attributions
+                    attributions = baseRealAttrs + tickSimAttrs
                 )
             }
         }
@@ -438,9 +775,123 @@ private fun AutonomousTradingAppShell() {
     var missingPrereqPopupItems by remember { mutableStateOf<List<String>>(emptyList()) }
     var runtimeErrorPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
     var repoUpdateModesPopup by remember { mutableStateOf<List<AccountMode>>(emptyList()) }
+    var showSubscriptionActivatedGithubPopup by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isUserLoggedInState) {
+        if (!isUserLoggedInState) return@LaunchedEffect
+        var prevSubActive = com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context)
+        while (isUserLoggedInState) {
+            try {
+                // 1. Check local expiry clock first so expired subscriptions disconnect immediately even offline
+                val expiredNow = com.autonomous.aitrading.security.DeviceAccessManager.enforceSubscriptionExpiryIfNeeded(
+                    context,
+                    com.autonomous.aitrading.BuildConfig.IS_ADMIN_APK
+                )
+                if (expiredNow) {
+                    com.autonomous.aitrading.bridge.PythonBotExecutor.clearModuleCache(context)
+                    uiState = uiState.copy(
+                        paperGithubConfig = uiState.paperGithubConfig.copy(secretKey = "", lastSyncedStatus = "Subscription Expired • Using dummy code"),
+                        liveGithubConfig = uiState.liveGithubConfig.copy(secretKey = "", lastSyncedStatus = "Subscription Expired • Using dummy code")
+                    )
+                }
+
+                // 2. Poll Admin Server for subscription status & rotated GitHub key
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.autonomous.aitrading.security.DeviceAccessManager.discoverSelfHostedAdminServer(context)
+                    com.autonomous.aitrading.security.DeviceAccessManager.refreshSubscriptionAndPaymentState(context)
+                }
+
+                val nowSubActive = com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context)
+                val syncedGhKey = com.autonomous.aitrading.security.DeviceAccessManager.getSyncedGithubRepoKey(context)
+                val needsBgSync = com.autonomous.aitrading.security.DeviceAccessManager.consumePendingAutoGithubSync(context) ||
+                    (nowSubActive && !com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(context))
+
+                if (nowSubActive && (!prevSubActive || needsBgSync)) {
+                    val activeBranch = uiState.liveGithubConfig.branch.ifBlank { uiState.paperGithubConfig.branch }.ifBlank { "main" }
+                    val activeKey = syncedGhKey.ifBlank { uiState.liveGithubConfig.secretKey }.ifBlank { uiState.paperGithubConfig.secretKey }
+                    val res = bridge.syncAllFiveGithubModules(activeBranch, activeKey)
+                    if (res.optBoolean("ok", false)) {
+                        val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
+                        val pUpd = uiState.paperGithubConfig.copy(
+                            repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                            secretKey = activeKey,
+                            lastSyncedStatus = "paper_bot.py • $stamp"
+                        )
+                        val lUpd = uiState.liveGithubConfig.copy(
+                            repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                            secretKey = activeKey,
+                            lastSyncedStatus = "live_bot.py • $stamp"
+                        )
+                        bridge.saveGitHubConfig(AccountMode.PAPER, pUpd.repoUrl, pUpd.branch, pUpd.secretKey, pUpd.lastSyncedStatus)
+                        bridge.saveGitHubConfig(AccountMode.LIVE, lUpd.repoUrl, lUpd.branch, lUpd.secretKey, lUpd.lastSyncedStatus)
+                        uiState = uiState.copy(paperGithubConfig = pUpd, liveGithubConfig = lUpd)
+                        if (!prevSubActive) {
+                            try {
+                                val nm = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                    val ch = android.app.NotificationChannel(
+                                        "account_activation_channel",
+                                        "Account Activation & Sync",
+                                        android.app.NotificationManager.IMPORTANCE_HIGH
+                                    )
+                                    nm.createNotificationChannel(ch)
+                                }
+                                val openIntent = android.content.Intent(context, MainActivity::class.java).apply {
+                                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                }
+                                val pi = android.app.PendingIntent.getActivity(
+                                    context, 7701, openIntent, android.app.PendingIntent.FLAG_IMMUTABLE
+                                )
+                                val canNotify = android.os.Build.VERSION.SDK_INT < 33 ||
+                                    androidx.core.content.ContextCompat.checkSelfPermission(
+                                        context, android.Manifest.permission.POST_NOTIFICATIONS
+                                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                if (canNotify) {
+                                    val notif = androidx.core.app.NotificationCompat.Builder(context, "account_activation_channel")
+                                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                                        .setContentTitle("Account Activated & Codes Synced")
+                                        .setContentText("Your account is activated and auto synced the codes. You can set a leverage and run the bot.")
+                                        .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(
+                                            "Your account is activated and auto synced the codes. You can set a leverage and run the bot."
+                                        ))
+                                        .setContentIntent(pi)
+                                        .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                                        .setAutoCancel(true)
+                                        .build()
+                                    nm.notify(7701, notif)
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                    } else {
+                        val errDetail = res.optString("error", "GitHub private repo sync failed")
+                        com.autonomous.aitrading.security.DeviceAccessManager.reportClientErrorToAdmin(
+                            context = context,
+                            subsystem = "GITHUB_KEY",
+                            title = "User Code Sync Failed",
+                            detail = errDetail,
+                            severity = "CRITICAL",
+                            aiFixHint = "Verify your 30-day GitHub token key is saved and valid in Admin App -> Security & Server Settings."
+                        )
+                        if (!com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(context)) {
+                            showSubscriptionActivatedGithubPopup = true
+                        }
+                    }
+                } else if (prevSubActive && !nowSubActive) {
+                    com.autonomous.aitrading.bridge.PythonBotExecutor.clearModuleCache(context)
+                    uiState = uiState.copy(
+                        paperGithubConfig = uiState.paperGithubConfig.copy(secretKey = "", lastSyncedStatus = "Subscription OFF • Using dummy code"),
+                        liveGithubConfig = uiState.liveGithubConfig.copy(secretKey = "", lastSyncedStatus = "Subscription OFF • Using dummy code")
+                    )
+                }
+                prevSubActive = nowSubActive
+            } catch (_: Throwable) {}
+            kotlinx.coroutines.delay(5_000L)
+        }
+    }
+    var lastRepoUpdateCheckMs by remember { mutableStateOf(0L) }
+    var repoUpdatePromptHandledSession by remember { mutableStateOf(false) }
     var modelUpdateModesPopup by remember { mutableStateOf<List<AccountMode>>(emptyList()) }
     var showPaperComparePopup by remember { mutableStateOf(false) }
-    var isAppInForeground by remember { mutableStateOf(true) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     fun recordAndNotifyError(mode: AccountMode, source: String, message: String) {
@@ -462,9 +913,10 @@ private fun AutonomousTradingAppShell() {
         recordAndNotifyError(uiState.activeAccount, "Engine / API / ML", err)
     }
 
-        LaunchedEffect(Unit) {
+    LaunchedEffect(isAppInForeground) {
         val timeFmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-        while (true) {
+        var lastStateFileModMs = 0L
+        while (isAppInForeground) {
             try {
                 val pending = bridge.consumeDeferredError()
                 if (pending != null) {
@@ -481,21 +933,26 @@ private fun AutonomousTradingAppShell() {
                         } else uiState
                     }
                 }
-                val stFile = java.io.File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_engine_state.json")
-                if (stFile.exists()) {
+                val rejections = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val stFile = java.io.File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_engine_state.json")
+                    if (!stFile.exists()) return@withContext emptyList<String>()
+                    val mod = stFile.lastModified()
+                    if (mod == lastStateFileModMs) return@withContext emptyList<String>()
+                    lastStateFileModMs = mod
                     val stObj = org.json.JSONObject(stFile.readText(Charsets.UTF_8))
-                    val stamp = timeFmt.format(java.util.Date())
-                    val newEntries = mutableListOf<ErrorLogEntryUi>()
-                    val rejArr = stObj.optJSONArray("last_order_rejections")
-                    if (rejArr != null) {
-                        for (i in 0 until rejArr.length()) {
-                            val m = rejArr.optString(i).trim()
-                            if (m.isNotEmpty() && uiState.liveErrorLogs.none { it.message == m }) {
-                                newEntries.add(ErrorLogEntryUi(stamp, "Live Engine", m))
-                            }
-                        }
+                    val rejArr = stObj.optJSONArray("last_order_rejections") ?: return@withContext emptyList<String>()
+                    val list = mutableListOf<String>()
+                    for (i in 0 until rejArr.length()) {
+                        val m = rejArr.optString(i).trim()
+                        if (m.isNotEmpty()) list.add(m)
                     }
-
+                    list
+                }
+                if (rejections.isNotEmpty()) {
+                    val stamp = timeFmt.format(java.util.Date())
+                    val newEntries = rejections
+                        .filter { m -> uiState.liveErrorLogs.none { it.message == m } }
+                        .map { m -> ErrorLogEntryUi(stamp, "Live Engine", m) }
                     if (newEntries.isNotEmpty()) {
                         uiState = uiState.copy(
                             liveErrorLogs = (newEntries + uiState.liveErrorLogs).take(100)
@@ -507,6 +964,81 @@ private fun AutonomousTradingAppShell() {
         }
     }
 
+    LaunchedEffect(isAppInForeground) {
+        if (!isAppInForeground) return@LaunchedEffect
+        kotlinx.coroutines.delay(4_000L)
+        while (isAppInForeground) {
+            val wasExpired31d = com.autonomous.aitrading.security.DeviceAccessManager.enforceSubscriptionExpiryIfNeeded(
+                context = context,
+                isAdminBuild = com.autonomous.aitrading.BuildConfig.IS_ADMIN_APK
+            )
+            if (wasExpired31d) {
+                com.autonomous.aitrading.bridge.PythonBotExecutor.clearModuleCache(context)
+                uiState = uiState.copy(
+                    paperGithubConfig = uiState.paperGithubConfig.copy(lastSyncedStatus = "Subscription expired (31 days) • Dummy code active"),
+                    liveGithubConfig = uiState.liveGithubConfig.copy(lastSyncedStatus = "Subscription expired (31 days) • Dummy code active")
+                )
+                runtimeErrorPopup = "31-Day Subscription Ended" to "Your 31-day GitHub access has ended and reverted to dummy code. Renew in Settings -> GitHub Settings."
+            }
+            val wasRevoked = com.autonomous.aitrading.security.DeviceAccessManager.checkRemoteSingleUserLogout(
+                context = context,
+                repoUrl = uiState.liveGithubConfig.repoUrl,
+                branch = uiState.liveGithubConfig.branch,
+                githubToken = uiState.liveGithubConfig.secretKey
+            )
+            if (wasRevoked) {
+                com.autonomous.aitrading.bridge.PythonBotExecutor.clearModuleCache(context)
+                uiState = uiState.copy(
+                    paperGithubConfig = uiState.paperGithubConfig.copy(lastSyncedStatus = "Using dummy code \u2022 connect GitHub with password"),
+                    liveGithubConfig = uiState.liveGithubConfig.copy(lastSyncedStatus = "Using dummy code \u2022 connect GitHub with password")
+                )
+                runtimeErrorPopup = "GitHub Access Revoked" to "Your device session was logged out by Admin. Reverted to dummy code \u2022 connect GitHub with password in Settings to re-sync."
+            }
+            val nowCheckMs = System.currentTimeMillis()
+            if (isUserLoggedInState &&
+                com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context) &&
+                !repoUpdatePromptHandledSession &&
+                (nowCheckMs - lastRepoUpdateCheckMs) >= 15 * 60_000L
+            ) {
+                lastRepoUpdateCheckMs = nowCheckMs
+                val outdated = bridge.checkForFixedRepoUpdates()
+                if (outdated.isNotEmpty() && repoUpdateModesPopup.isEmpty()) {
+                    repoUpdateModesPopup = outdated
+                }
+            }
+            kotlinx.coroutines.delay(60_000L)
+        }
+    }
+
+    LaunchedEffect(uiState.googleDriveConfig.isConnected, uiState.googleDriveConfig.autoSyncEnabled) {
+        if (!uiState.googleDriveConfig.isConnected || !uiState.googleDriveConfig.autoSyncEnabled) return@LaunchedEffect
+        val driveMgr = com.autonomous.aitrading.sync.GoogleDriveSyncManager(context)
+        while (uiState.googleDriveConfig.isConnected && uiState.googleDriveConfig.autoSyncEnabled) {
+            kotlinx.coroutines.delay(30 * 60_000L)
+            try {
+                val payload = org.json.JSONObject().apply {
+                    put("exported_at", System.currentTimeMillis())
+                    put("paper_equity", uiState.paperState.totalEquity)
+                    put("live_equity", uiState.liveState.totalEquity)
+                    put("paper_coins", org.json.JSONArray(uiState.paperCoins))
+                    put("live_coins", org.json.JSONArray(uiState.liveTrainedCoins))
+                }.toString(2)
+                val res = driveMgr.syncAllAppBackupsToDrive(
+                    accessToken = driveMgr.getSavedAccessToken(),
+                    syncReports = uiState.googleDriveConfig.syncReports,
+                    syncMlModels = uiState.googleDriveConfig.syncMlModels,
+                    syncAppData = uiState.googleDriveConfig.syncAppData,
+                    reportsSnapshotJson = payload
+                )
+                res.onSuccess { msg ->
+                    val updated = uiState.googleDriveConfig.copy(lastSyncStatus = "Auto-synced \u2022 $msg")
+                    driveMgr.saveConfig(updated)
+                    uiState = uiState.copy(googleDriveConfig = updated)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -514,7 +1046,8 @@ private fun AutonomousTradingAppShell() {
                 val pending = bridge.consumeDeferredError()
                 if (pending != null) {
                     val (errMode, errSource, errMsg) = pending
-                    val entry = ErrorLogEntryUi("DEFERRED", errSource, errMsg)
+                    val safeMsg = com.autonomous.aitrading.security.SecurityHardeningManager.redactSensitiveText(context, errMsg)
+                    val entry = ErrorLogEntryUi("DEFERRED", errSource, safeMsg)
                     uiState = if (errMode == AccountMode.PAPER) {
                         uiState.copy(paperErrorLogs = listOf(entry) + uiState.paperErrorLogs)
                     } else {
@@ -522,11 +1055,21 @@ private fun AutonomousTradingAppShell() {
                     }
                     runtimeErrorPopup = "${errMode.label} • $errSource" to errMsg
                 }
-                scope.launch {
+                suspend fun checkGithubUpdatesNow() {
+                    val nowMs = System.currentTimeMillis()
+                    if (!com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context) ||
+                        repoUpdatePromptHandledSession ||
+                        (nowMs - lastRepoUpdateCheckMs) < 15 * 60_000L
+                    ) return
+                    lastRepoUpdateCheckMs = nowMs
                     val outdated = bridge.checkForFixedRepoUpdates()
-                    if (outdated.isNotEmpty()) {
+                    if (outdated.isNotEmpty() && repoUpdateModesPopup.isEmpty()) {
                         repoUpdateModesPopup = outdated
                     }
+                }
+
+                scope.launch {
+                    checkGithubUpdatesNow()
                     val outdatedModels = bridge.checkForFixedModelUpdates()
                     val modesNeedingPopup = mutableListOf<AccountMode>()
                     for (m in outdatedModels) {
@@ -606,6 +1149,66 @@ private fun AutonomousTradingAppShell() {
     
 
     
+
+    val isAdminServerReachable by com.autonomous.aitrading.security.DeviceAccessManager.isAdminServerReachableFlow.collectAsState()
+    var serverOfflineBannerDismissed by remember { mutableStateOf(false) }
+    LaunchedEffect(isAdminServerReachable) {
+        if (isAdminServerReachable) serverOfflineBannerDismissed = false
+    }
+
+    if (isUserLoggedInState && !isAdminServerReachable && !serverOfflineBannerDismissed) {
+        AlertDialog(
+            onDismissRequest = { serverOfflineBannerDismissed = true },
+            containerColor = CardSurface,
+            title = {
+                Text(
+                    text = "Server Maintenance Notice",
+                    color = WarningAmber,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            },
+            text = {
+                Text(
+                    text = "Admin Server is currently offline. Your trading continues smoothly without interruption.\n\nAny subscription payments will be automatically verified and your account activated when the server is up again. Sorry for the inconvenience.",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { serverOfflineBannerDismissed = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas)
+                ) {
+                    Text("Continue Trading", fontWeight = FontWeight.ExtraBold)
+                }
+            }
+        )
+    }
+
+    if (layer1LearnedPopup != null) {
+        AlertDialog(
+            onDismissRequest = { layer1LearnedPopup = null },
+            containerColor = CardSurface,
+            title = {
+                Text(text = layer1LearnedPopup?.first ?: "Layer 1 Self-Learning Update", color = androidx.compose.ui.graphics.Color(0xFF00E676))
+            },
+            text = {
+                Text(
+                    text = layer1LearnedPopup?.second ?: "",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { layer1LearnedPopup = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFF00E676), contentColor = androidx.compose.ui.graphics.Color(0xFF0B1418))
+                ) {
+                    Text("Got It")
+                }
+            }
+        )
+    }
 
     if (missingPrereqPopupTitle != null) {
         AlertDialog(
@@ -709,17 +1312,39 @@ private fun AutonomousTradingAppShell() {
         )
     }
 
-    if (repoUpdateModesPopup.isNotEmpty()) {
-        val targetLabels = repoUpdateModesPopup.joinToString(" & ") { it.label }
+
+    var lastResumeSyncCheckMs by remember { mutableLongStateOf(0L) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastResumeSyncCheckMs > 3_000L) {
+                    lastResumeSyncCheckMs = nowMs
+                    if (isUserLoggedInState && com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context)) {
+                        scope.launch {
+                            val outdated = bridge.checkForFixedRepoUpdates()
+                            if (outdated.isNotEmpty() && repoUpdateModesPopup.isEmpty()) {
+                                repoUpdateModesPopup = outdated
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (isUserLoggedInState && showSubscriptionActivatedGithubPopup) {
         AlertDialog(
-            onDismissRequest = { repoUpdateModesPopup = emptyList() },
+            onDismissRequest = { showSubscriptionActivatedGithubPopup = false },
             containerColor = CardSurface,
             title = {
-                Text(text = "Bot Code Updated", color = EmeraldAccent)
+                Text(text = "Subscription Activated!", color = EmeraldAccent, fontWeight = FontWeight.ExtraBold)
             },
             text = {
                 Text(
-                    text = "The bot code is updated for $targetLabels. Sync now and update your app.",
+                    text = "Your subscription is now ACTIVE. Sync all 5 real AI & Bot modules from GitHub now to replace the dummy code?",
                     color = TextPrimary,
                     fontSize = 13.sp
                 )
@@ -727,32 +1352,80 @@ private fun AutonomousTradingAppShell() {
             confirmButton = {
                 Button(
                     onClick = {
-                        val modesToSync = repoUpdateModesPopup
-                        repoUpdateModesPopup = emptyList()
+                        showSubscriptionActivatedGithubPopup = false
                         scope.launch {
-                            modesToSync.forEach { m ->
-                                val cfg = if (m == AccountMode.PAPER) uiState.paperGithubConfig else uiState.liveGithubConfig
-                                val res = bridge.syncPrivateGithub(
-                                    m,
-                                    BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
-                                    cfg.branch,
-                                    cfg.secretKey
+                            val activeCfg = if (uiState.liveGithubConfig.secretKey.isNotBlank()) uiState.liveGithubConfig else uiState.paperGithubConfig
+                            val res = bridge.syncAllFiveGithubModules(activeCfg.branch.ifBlank { "main" }, activeCfg.secretKey)
+                            if (res.optBoolean("ok", false)) {
+                                val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
+                                val pUpd = uiState.paperGithubConfig.copy(
+                                    repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                                    lastSyncedStatus = "paper_bot.py • $stamp"
                                 )
-                                if (res.optBoolean("ok", false)) {
-                                    bridge.markRepoSyncedLatest(m)
-                                    val updated = cfg.copy(
-                                        repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
-                                        lastSyncedStatus = "${bridge.getExpectedBotFileName(m)} • " + java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
-                                    )
-                                    bridge.saveGitHubConfig(m, updated.repoUrl, updated.branch, updated.secretKey, updated.lastSyncedStatus)
-                                    uiState = if (m == AccountMode.PAPER) {
-                                        uiState.copy(paperGithubConfig = updated)
-                                    } else {
-                                        uiState.copy(liveGithubConfig = updated)
-                                    }
-                                } else {
-                                    recordAndNotifyError(m, "Bot Code Update", res.optString("error", "Sync failed"))
-                                }
+                                val lUpd = uiState.liveGithubConfig.copy(
+                                    repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                                    lastSyncedStatus = "live_bot.py • $stamp"
+                                )
+                                bridge.saveGitHubConfig(AccountMode.PAPER, pUpd.repoUrl, pUpd.branch, pUpd.secretKey, pUpd.lastSyncedStatus)
+                                bridge.saveGitHubConfig(AccountMode.LIVE, lUpd.repoUrl, lUpd.branch, lUpd.secretKey, lUpd.lastSyncedStatus)
+                                uiState = uiState.copy(paperGithubConfig = pUpd, liveGithubConfig = lUpd)
+                            } else {
+                                recordAndNotifyError(AccountMode.LIVE, "GitHub Code Sync", res.optString("error", "Sync failed"))
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas)
+                ) {
+                    Text("SYNC GITHUB CODE NOW", fontWeight = FontWeight.ExtraBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSubscriptionActivatedGithubPopup = false }) {
+                    Text("Later", color = TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (isUserLoggedInState && com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(context) && repoUpdateModesPopup.isNotEmpty()) {
+        val targetLabels = repoUpdateModesPopup.joinToString(" & ") { it.label }
+        val changedFilesText = bridge.getOutdatedGithubFilesLabel()
+        AlertDialog(
+            onDismissRequest = { repoUpdateModesPopup = emptyList(); repoUpdatePromptHandledSession = true },
+            containerColor = CardSurface,
+            title = {
+                Text(text = "Bot & AI Code Updated", color = EmeraldAccent)
+            },
+            text = {
+                Text(
+                    text = "New GitHub code detected ($changedFilesText) affecting $targetLabels. Sync all 5 AI & Bot modules now?",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        repoUpdateModesPopup = emptyList()
+                        repoUpdatePromptHandledSession = true
+                        scope.launch {
+                            val activeCfg = if (uiState.liveGithubConfig.secretKey.isNotBlank()) uiState.liveGithubConfig else uiState.paperGithubConfig
+                            val res = bridge.syncAllFiveGithubModules(activeCfg.branch, activeCfg.secretKey)
+                            if (res.optBoolean("ok", false)) {
+                                val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
+                                val pUpd = uiState.paperGithubConfig.copy(
+                                    repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                                    lastSyncedStatus = "paper_bot.py • $stamp"
+                                )
+                                val lUpd = uiState.liveGithubConfig.copy(
+                                    repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                                    lastSyncedStatus = "live_bot.py • $stamp"
+                                )
+                                bridge.saveGitHubConfig(AccountMode.PAPER, pUpd.repoUrl, pUpd.branch, pUpd.secretKey, pUpd.lastSyncedStatus)
+                                bridge.saveGitHubConfig(AccountMode.LIVE, lUpd.repoUrl, lUpd.branch, lUpd.secretKey, lUpd.lastSyncedStatus)
+                                uiState = uiState.copy(paperGithubConfig = pUpd, liveGithubConfig = lUpd)
+                            } else {
+                                recordAndNotifyError(AccountMode.LIVE, "Bot & AI Code Update", res.optString("error", "Sync failed"))
                             }
                         }
                     },
@@ -869,6 +1542,22 @@ private fun AutonomousTradingAppShell() {
         )
     }
 
+    if (!isUserLoggedInState) {
+        UserLoginScreen(
+            onLoggedIn = { _, loggedEmail ->
+                val gCfg = uiState.googleDriveConfig.copy(
+                    connectedEmail = loggedEmail,
+                    isConnected = true,
+                    lastSyncStatus = "Bound to $loggedEmail"
+                )
+                com.autonomous.aitrading.sync.GoogleDriveSyncManager(context).saveConfig(gCfg)
+                uiState = uiState.copy(googleDriveConfig = gCfg)
+                isUserLoggedInState = true
+            }
+        )
+        return
+    }
+
     Scaffold(
         containerColor = PrimaryCanvas,
         bottomBar = {
@@ -907,8 +1596,8 @@ private fun AutonomousTradingAppShell() {
             navController = navController,
             startDestination = BottomTab.HOME.route,
             modifier = Modifier.padding(innerPadding),
-            enterTransition = { fadeIn(animationSpec = tween(220)) },
-            exitTransition = { fadeOut(animationSpec = tween(220)) }
+            enterTransition = { fadeIn(animationSpec = tween(110)) },
+            exitTransition = { fadeOut(animationSpec = tween(110)) }
         ) {
             composable(BottomTab.HOME.route) {
                 HomeScreen(
@@ -1003,7 +1692,7 @@ private fun AutonomousTradingAppShell() {
                                     bridge.emergencyCloseAllLive()
                                     syncAllLiveAccountData()
         val rankedOnLaunch = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
-        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(uiState.strategies)
+        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(bridge.loadPaperStrategies(uiState.strategies))
         uiState = uiState.copy(
             onlineStrategyCatalog = if (rankedOnLaunch.isNotEmpty()) rankedOnLaunch else uiState.onlineStrategyCatalog,
             strategies = auditedStrategies
@@ -1034,7 +1723,7 @@ private fun AutonomousTradingAppShell() {
                                 bridge.closeSingleLivePosition(targetPos.symbol)
                                 syncAllLiveAccountData()
         val rankedOnLaunch = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
-        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(uiState.strategies)
+        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(bridge.loadPaperStrategies(uiState.strategies))
         uiState = uiState.copy(
             onlineStrategyCatalog = if (rankedOnLaunch.isNotEmpty()) rankedOnLaunch else uiState.onlineStrategyCatalog,
             strategies = auditedStrategies
@@ -1047,25 +1736,35 @@ private fun AutonomousTradingAppShell() {
                     },
                     onToggleMarketFilter = { isCrypto, enabled ->
                         val mode = uiState.activeAccount
+                        val defaultForexPairs = listOf("EURUSD/USDT", "GBPUSD/USDT", "XAU/USDT", "XAG/USDT")
                         if (mode == AccountMode.PAPER) {
                             val updated = if (isCrypto) uiState.paperState.copy(cryptoEnabled = enabled) else uiState.paperState.copy(forexEnabled = enabled)
                             bridge.saveFullAccountConfig(AccountMode.PAPER, updated)
-                            uiState = uiState.copy(paperState = updated)
+                            var nextPaperCoins = uiState.paperCoins
+                            if (!isCrypto && enabled && nextPaperCoins.none { bridge.isForexPairSymbol(it) }) {
+                                nextPaperCoins = (nextPaperCoins + defaultForexPairs).distinct()
+                                bridge.savePaperCoins(nextPaperCoins)
+                            }
+                            uiState = uiState.copy(paperState = updated, paperCoins = nextPaperCoins)
+                            if (!isCrypto && enabled) {
+                                bridge.triggerAiCopilotNow("Forex enabled in Paper — auto-selecting & training Forex + Crypto pairs.")
+                            }
                         } else {
                             val updated = if (isCrypto) uiState.liveState.copy(cryptoEnabled = enabled) else uiState.liveState.copy(forexEnabled = enabled)
                             bridge.saveFullAccountConfig(AccountMode.LIVE, updated)
-                            uiState = uiState.copy(liveState = updated)
+                            var nextLiveCoins = uiState.liveTrainedCoins
+                            if (!isCrypto && enabled && nextLiveCoins.none { bridge.isForexPairSymbol(it) }) {
+                                nextLiveCoins = (nextLiveCoins + defaultForexPairs).distinct()
+                            }
+                            uiState = uiState.copy(liveState = updated, liveTrainedCoins = nextLiveCoins)
+                            if (!isCrypto && enabled) {
+                                bridge.triggerAiCopilotNow("Forex enabled in Live — auto-selecting & training Forex + Crypto pairs.")
+                            }
                         }
                     },
                     onSyncLiveFunds = {
                         scope.launch {
                             syncAllLiveAccountData()
-        val rankedOnLaunch = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
-        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(uiState.strategies)
-        uiState = uiState.copy(
-            onlineStrategyCatalog = if (rankedOnLaunch.isNotEmpty()) rankedOnLaunch else uiState.onlineStrategyCatalog,
-            strategies = auditedStrategies
-        )
                         }
                     },
                     onUpdateAutoRetrainDays = { days ->
@@ -1162,7 +1861,7 @@ private fun AutonomousTradingAppShell() {
                         scope.launch {
                             uiState = uiState.copy(lastStrategyCatalogSync = "Scanning top 25 online strategies & auditing active strategies...")
                             val ranked = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
-                            val audited = bridge.evaluateActiveStrategiesHealth(uiState.strategies)
+                            val audited = bridge.evaluateActiveStrategiesHealth(bridge.loadPaperStrategies(uiState.strategies))
                             val sdf = SimpleDateFormat("HH:mm 'UTC'", Locale.US).apply {
                                 timeZone = TimeZone.getTimeZone("UTC")
                             }
@@ -1199,12 +1898,19 @@ private fun AutonomousTradingAppShell() {
                         uiState = uiState.copy(selectedTimeframe = tf)
                     },
                     onResetReport = { accountMode, timeframe ->
+                        val isSimMode = !uiState.liveState.liveOrdersArmed
                         if (accountMode == AccountMode.LIVE) {
-                            bridge.saveLiveReportsResetTimestamp(System.currentTimeMillis())
+                            if (isSimMode) {
+                                bridge.saveSimulatedLiveReportsResetTimestamp(System.currentTimeMillis(), timeframe)
+                            } else {
+                                bridge.saveLiveReportsResetTimestamp(System.currentTimeMillis(), timeframe)
+                            }
                         }
                         uiState = uiState.copy(
                             attributions = uiState.attributions.filterNot {
-                                it.account == accountMode && (timeframe.equals("Overall", ignoreCase = true) || timeframe.equals("ALL", ignoreCase = true) || it.timeframe.equals(timeframe, ignoreCase = true))
+                                it.account == accountMode &&
+                                    it.isSimulated == isSimMode &&
+                                    (timeframe.equals("Overall", ignoreCase = true) || timeframe.equals("ALL", ignoreCase = true) || it.timeframe.equals(timeframe, ignoreCase = true))
                             }
                         )
                     }
@@ -1256,7 +1962,7 @@ private fun AutonomousTradingAppShell() {
                             scope.launch {
                                 syncAllLiveAccountData()
         val rankedOnLaunch = bridge.discoverAndRankOnlineStrategies(uiState.onlineStrategyCatalog)
-        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(uiState.strategies)
+        val auditedStrategies = bridge.evaluateActiveStrategiesHealth(bridge.loadPaperStrategies(uiState.strategies))
         uiState = uiState.copy(
             onlineStrategyCatalog = if (rankedOnLaunch.isNotEmpty()) rankedOnLaunch else uiState.onlineStrategyCatalog,
             strategies = auditedStrategies
@@ -1265,13 +1971,24 @@ private fun AutonomousTradingAppShell() {
                         }
                     },
                     onSyncGithubRepo = { accountMode, config ->
-                        scope.launch {
+                        if (config.lastSyncedStatus.startsWith("STATE_ONLY:")) {
+                            val cleanStatus = config.lastSyncedStatus.removePrefix("STATE_ONLY:")
+                            val upd = config.copy(repoUrl = BotRuntimeBridge.FIXED_GITHUB_REPO_URL, lastSyncedStatus = cleanStatus)
+                            bridge.saveGitHubConfig(accountMode, upd.repoUrl, upd.branch, upd.secretKey, cleanStatus)
+                            uiState = if (accountMode == AccountMode.PAPER) {
+                                uiState.copy(paperGithubConfig = upd)
+                            } else {
+                                uiState.copy(liveGithubConfig = upd)
+                            }
+                        } else scope.launch {
                             val res = bridge.syncPrivateGithub(
                                 accountMode,
                                 config.repoUrl,
                                 config.branch,
                                 config.secretKey
                             )
+                            val syncedStrats = bridge.evaluateActiveStrategiesHealth(bridge.loadPaperStrategies(uiState.strategies))
+                            uiState = uiState.copy(strategies = syncedStrats)
                             val updatedConfig = if (res.optBoolean("ok", false)) {
                                 bridge.markRepoSyncedLatest(accountMode)
                                 config.copy(
@@ -1292,6 +2009,7 @@ private fun AutonomousTradingAppShell() {
                         }
                     },
                     onUpdateGoogleDriveConfig = { updatedDrive ->
+                        com.autonomous.aitrading.sync.GoogleDriveSyncManager(context).saveConfig(updatedDrive)
                         uiState = uiState.copy(googleDriveConfig = updatedDrive)
                     },
                     onPromoteSingleCoinToLive = { symbol ->

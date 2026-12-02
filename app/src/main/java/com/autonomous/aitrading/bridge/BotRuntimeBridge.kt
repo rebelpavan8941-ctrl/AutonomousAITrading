@@ -184,12 +184,12 @@ class BotRuntimeBridge private constructor(context: Context) {
         val activeEvaluations = mutableListOf<DailyCoinAdvice>()
         val newSuggestions = mutableListOf<DailyCoinAdvice>()
 
-        val forexPool = if (prefs.getBoolean("market_forex_${mode.name}", true)) {
-            listOf("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "EUR/JPY", "GBP/JPY", "NZD/USD")
+        val forexPool = if (prefs.getBoolean("${mode.name}_forex_enabled", false)) {
+            listOf("EURUSD/USDT", "GBPUSD/USDT", "XAU/USDT", "XAG/USDT")
         } else {
             emptyList()
         }
-        val cryptoPool = if (prefs.getBoolean("market_crypto_${mode.name}", true)) {
+        val cryptoPool = if (prefs.getBoolean("${mode.name}_crypto_enabled", true)) {
             listOf(
                 "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "DOGE/USDT",
                 "ADA/USDT", "AVAX/USDT", "LINK/USDT", "SUI/USDT", "NEAR/USDT",
@@ -375,28 +375,56 @@ class BotRuntimeBridge private constructor(context: Context) {
         val prefix = mode.name
         val cleanKey = apiKey.trim()
         val cleanSec = apiSecret.trim()
+        // Save endpoint in standard prefs and immediately scrub any legacy plaintext key fallbacks
         prefs.edit()
             .putString("${prefix}_endpoint", endpoint)
-            .putString("${prefix}_api_key_fallback", cleanKey)
-            .putString("${prefix}_api_secret_fallback", cleanSec)
+            .remove("${prefix}_api_key_fallback")
+            .remove("${prefix}_api_secret_fallback")
             .apply()
-        try {
-            encryptedPrefs.edit()
-                .putString("${prefix}_api_key", cleanKey)
-                .putString("${prefix}_api_secret", cleanSec)
-                .apply()
-        } catch (_: Exception) {
-        }
+        encryptedPrefs.edit()
+            .putString("${prefix}_api_key", cleanKey)
+            .putString("${prefix}_api_secret", cleanSec)
+            .apply()
     }
 
     fun getApiKey(mode: AccountMode): String {
-        val enc = try { encryptedPrefs.getString("${mode.name}_api_key", null) } catch (_: Exception) { null }
-        return if (!enc.isNullOrBlank()) enc else (prefs.getString("${mode.name}_api_key_fallback", "") ?: "")
+        val prefix = mode.name
+        val enc = try { encryptedPrefs.getString("${prefix}_api_key", null) } catch (_: Exception) { null }
+        if (!enc.isNullOrBlank()) {
+            if (prefs.contains("${prefix}_api_key_fallback")) {
+                prefs.edit().remove("${prefix}_api_key_fallback").apply()
+            }
+            return enc
+        }
+        // One-time auto-migration from legacy plaintext fallback into Android Keystore EncryptedSharedPreferences
+        val legacy = prefs.getString("${prefix}_api_key_fallback", "") ?: ""
+        if (legacy.isNotBlank()) {
+            try {
+                encryptedPrefs.edit().putString("${prefix}_api_key", legacy).apply()
+                prefs.edit().remove("${prefix}_api_key_fallback").apply()
+            } catch (_: Exception) {}
+        }
+        return legacy
     }
 
     fun getApiSecret(mode: AccountMode): String {
-        val enc = try { encryptedPrefs.getString("${mode.name}_api_secret", null) } catch (_: Exception) { null }
-        return if (!enc.isNullOrBlank()) enc else (prefs.getString("${mode.name}_api_secret_fallback", "") ?: "")
+        val prefix = mode.name
+        val enc = try { encryptedPrefs.getString("${prefix}_api_secret", null) } catch (_: Exception) { null }
+        if (!enc.isNullOrBlank()) {
+            if (prefs.contains("${prefix}_api_secret_fallback")) {
+                prefs.edit().remove("${prefix}_api_secret_fallback").apply()
+            }
+            return enc
+        }
+        // One-time auto-migration from legacy plaintext fallback into Android Keystore EncryptedSharedPreferences
+        val legacy = prefs.getString("${prefix}_api_secret_fallback", "") ?: ""
+        if (legacy.isNotBlank()) {
+            try {
+                encryptedPrefs.edit().putString("${prefix}_api_secret", legacy).apply()
+                prefs.edit().remove("${prefix}_api_secret_fallback").apply()
+            } catch (_: Exception) {}
+        }
+        return legacy
     }
 
     fun saveApiTelemetry(mode: AccountMode, rateLimit: String, statusText: String, lastError: String) {
@@ -455,7 +483,7 @@ class BotRuntimeBridge private constructor(context: Context) {
         val baseUrl = if (endpoint.equals("Testnet", ignoreCase = true) || endpoint.equals("Demo", ignoreCase = true)) {
             "https://api-demo.bybit.com"
         } else {
-            "https://api.bybit.com"
+            "https://api.bytick.com"
         }
         val request = okhttp3.Request.Builder()
             .url("$baseUrl/v5/market/instruments-info?category=linear")
@@ -496,6 +524,320 @@ class BotRuntimeBridge private constructor(context: Context) {
             apiSecret = getApiSecret(mode),
             endpoint = getEndpoint(mode)
         )
+    }
+
+
+    // =========================================================================
+    // ISOLATED SIMULATED LIVE LEDGER (when liveOrdersArmed == false)
+    // =========================================================================
+    private val simLedgerLock = Any()
+
+    private fun simulatedLiveLedgerFile(): File =
+        File(liveDir, "simulated_live_state.json").apply { parentFile?.mkdirs() }
+
+    private fun loadSimulatedLiveLedger(): JSONObject = synchronized(simLedgerLock) {
+        val f = simulatedLiveLedgerFile()
+        if (f.exists() && f.length() > 0L) {
+            try {
+                return JSONObject(f.readText(Charsets.UTF_8))
+            } catch (_: Throwable) {}
+        }
+        return JSONObject()
+            .put("open_positions", JSONArray())
+            .put("closed_trades", JSONArray())
+    }
+
+    private fun saveSimulatedLiveLedger(obj: JSONObject) = synchronized(simLedgerLock) {
+        writeJsonAtomically(simulatedLiveLedgerFile(), obj.toString(2))
+    }
+
+    private fun fetchLiveMarketPricesMap(endpoint: String): Map<String, Double> {
+        val baseUrl = if (endpoint.equals("Testnet", ignoreCase = true) || endpoint.equals("Demo", ignoreCase = true)) {
+            "https://api-demo.bybit.com"
+        } else {
+            "https://api.bybit.com"
+        }
+        val out = mutableMapOf<String, Double>()
+        try {
+            val req = okhttp3.Request.Builder()
+                .url("$baseUrl/v5/market/tickers?category=linear")
+                .get()
+                .build()
+            okhttp3.OkHttpClient().newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (body.isNotBlank()) {
+                    val list = JSONObject(body).optJSONObject("result")?.optJSONArray("list")
+                    if (list != null) {
+                        for (i in 0 until list.length()) {
+                            val item = list.optJSONObject(i) ?: continue
+                            val sym = item.optString("symbol", "").uppercase().trim()
+                            val last = item.optString("lastPrice", "").toDoubleOrNull()
+                                ?: item.optString("markPrice", "").toDoubleOrNull()
+                                ?: 0.0
+                            if (sym.isNotBlank() && last > 0.0) {
+                                out[sym] = last
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    fun getSimulatedPeriodResetTimestampsMs(): Map<String, Long> {
+        val base = getPeriodResetTimestampsMs()
+        val mOverall = prefs.getLong("sim_live_reports_reset_epoch_ms", 0L)
+        val mWeek = prefs.getLong("sim_live_reports_weekly_reset_ms", 0L)
+        val mMonth = prefs.getLong("sim_live_reports_monthly_reset_ms", 0L)
+        val mYear = prefs.getLong("sim_live_reports_yearly_reset_ms", 0L)
+        return mapOf(
+            "Weekly" to maxOf(base["Weekly"] ?: 0L, mWeek, mOverall),
+            "Monthly" to maxOf(base["Monthly"] ?: 0L, mMonth, mOverall),
+            "Yearly" to maxOf(base["Yearly"] ?: 0L, mYear, mOverall),
+            "Overall" to mOverall
+        )
+    }
+
+    fun saveSimulatedLiveReportsResetTimestamp(epochMs: Long, period: String = "Overall") {
+        val norm = period.trim().lowercase()
+        val ed = prefs.edit()
+        when (norm) {
+            "weekly" -> ed.putLong("sim_live_reports_weekly_reset_ms", epochMs)
+            "monthly" -> ed.putLong("sim_live_reports_monthly_reset_ms", epochMs)
+            "yearly" -> ed.putLong("sim_live_reports_yearly_reset_ms", epochMs)
+            else -> {
+                ed.putLong("sim_live_reports_reset_epoch_ms", epochMs)
+                ed.putLong("sim_live_reports_weekly_reset_ms", epochMs)
+                ed.putLong("sim_live_reports_monthly_reset_ms", epochMs)
+                ed.putLong("sim_live_reports_yearly_reset_ms", epochMs)
+            }
+        }
+        ed.apply()
+    }
+
+    fun buildSimulatedPeriodSummariesJson(): JSONObject {
+        val ledger = loadSimulatedLiveLedger()
+        val closedArr = ledger.optJSONArray("closed_trades") ?: JSONArray()
+        val cutoffs = getSimulatedPeriodResetTimestampsMs()
+        val root = JSONObject()
+        for ((periodName, minTs) in cutoffs) {
+            val stats = linkedMapOf<String, Triple<Int, Int, Double>>()
+            for (i in 0 until closedArr.length()) {
+                val t = closedArr.optJSONObject(i) ?: continue
+                val closedAt = t.optLong("closed_at_ms", 0L)
+                if (minTs > 0L && (closedAt <= 0L || closedAt < minTs)) continue
+                val sym = t.optString("symbol", "").ifBlank { continue }
+                val pnl = t.optDouble("net_pnl", 0.0)
+                val cur = stats[sym] ?: Triple(0, 0, 0.0)
+                stats[sym] = Triple(cur.first + 1, cur.second + (if (pnl >= 0.0) 1 else 0), cur.third + pnl)
+            }
+            val pArr = JSONArray()
+            for ((sym, st) in stats) {
+                val wr = if (st.first > 0) Math.round((st.second * 1000.0 / st.first)) / 10.0 else 0.0
+                pArr.put(
+                    JSONObject()
+                        .put("symbol", sym)
+                        .put("trades", st.first)
+                        .put("wins", st.second)
+                        .put("losses", st.first - st.second)
+                        .put("win_rate_pct", wr)
+                        .put("realized_pnl", Math.round(st.third * 10000.0) / 10000.0)
+                        .put("is_simulated", true)
+                )
+            }
+            root.put(periodName, pArr)
+        }
+        return root
+    }
+
+    private fun syncAndInjectSimulatedLivePositions(
+        targetJson: JSONObject,
+        isFromEngineTick: Boolean,
+        leverage: Int = getSavedLeverage(AccountMode.LIVE),
+        maxOpenPositions: Int = getSavedMaxPositions(AccountMode.LIVE),
+        riskPerTradePct: Double = prefs.getFloat("${AccountMode.LIVE.name}_risk_per_trade", 1.5f).toDouble(),
+        walletBalanceHint: Double = 0.0
+    ) {
+        val liveArmed = prefs.getBoolean("${AccountMode.LIVE.name}_live_orders_armed", false)
+        val ledger = loadSimulatedLiveLedger()
+        val storedOpen = ledger.optJSONArray("open_positions") ?: JSONArray()
+        val storedClosed = ledger.optJSONArray("closed_trades") ?: JSONArray()
+
+        // If Live Orders Execution is ON and no simulated positions remain, attach simulated period summaries only
+        if (liveArmed && storedOpen.length() == 0) {
+            targetJson.put("simulated_period_summaries", buildSimulatedPeriodSummariesJson())
+            return
+        }
+
+        val slPct = prefs.getFloat("${AccountMode.LIVE.name}_stop_loss", 0.8f).toDouble().coerceAtLeast(0.2)
+        val tpPct = prefs.getFloat("${AccountMode.LIVE.name}_take_profit", 2.4f).toDouble().coerceAtLeast(0.4)
+        val endpoint = getEndpoint(AccountMode.LIVE)
+        val priceMap = fetchLiveMarketPricesMap(endpoint)
+        val nowMs = System.currentTimeMillis()
+
+        val activeMap = linkedMapOf<String, JSONObject>()
+        for (i in 0 until storedOpen.length()) {
+            val o = storedOpen.optJSONObject(i) ?: continue
+            val norm = o.optString("symbol", "").replace("/", "").uppercase().trim()
+            if (norm.isNotBlank()) activeMap[norm] = o
+        }
+
+        // 1. Absorb any simulated/virtual positions emitted directly by live_bot.py
+        if (!liveArmed) {
+            val rawPosArr = targetJson.optJSONArray("open_positions") ?: targetJson.optJSONArray("positions") ?: JSONArray()
+            for (i in 0 until rawPosArr.length()) {
+                val p = rawPosArr.optJSONObject(i) ?: continue
+                val dispSym = p.optString("symbol", "").trim()
+                val norm = dispSym.replace("/", "").uppercase()
+                if (norm.isBlank() || activeMap.containsKey(norm)) continue
+                val entry = p.optDouble("entry_price", 0.0).let { if (it > 0.0) it else (priceMap[norm] ?: 0.0) }
+                if (entry <= 0.0) continue
+                val side = p.optString("side", "LONG").uppercase()
+                val lev = p.optInt("leverage", leverage).coerceAtLeast(1)
+                val baseCap = walletBalanceHint.takeIf { it > 0.0 } ?: 100.0
+                val margin = p.optDouble("margin", 0.0).takeIf { it > 0.0 } ?: ((baseCap * (riskPerTradePct / 100.0)).coerceAtLeast(5.0))
+                val qty = p.optDouble("qty", 0.0).takeIf { it > 0.0 } ?: ((margin * lev) / entry)
+                val sl = p.optDouble("stop_loss", 0.0).takeIf { it > 0.0 }
+                    ?: if (side == "SHORT") entry * (1.0 + slPct / 100.0) else entry * (1.0 - slPct / 100.0)
+                val tp = p.optDouble("take_profit", 0.0).takeIf { it > 0.0 }
+                    ?: if (side == "SHORT") entry * (1.0 - tpPct / 100.0) else entry * (1.0 + tpPct / 100.0)
+
+                activeMap[norm] = JSONObject()
+                    .put("symbol", if (dispSym.contains("/")) dispSym else "${norm.removeSuffix("USDT")}/USDT")
+                    .put("side", side)
+                    .put("entry_price", entry)
+                    .put("mark_price", priceMap[norm] ?: entry)
+                    .put("leverage", lev)
+                    .put("qty", qty)
+                    .put("margin", margin)
+                    .put("stop_loss", sl)
+                    .put("take_profit", tp)
+                    .put("opened_at_ms", nowMs)
+                    .put("is_simulated", true)
+            }
+
+            // 2. Also detect simulated trade entries logged in diagnostics or actionable signals when open_positions was empty
+            if (isFromEngineTick && activeMap.size < maxOpenPositions) {
+                val diagArr = targetJson.optJSONArray("diagnostics") ?: JSONArray()
+                val trainedSet = getImportedModelCoins(AccountMode.LIVE).map { it.replace("/", "").uppercase() }.toSet()
+                val candPairs = mutableListOf<Pair<String, String>>()
+
+                for (i in 0 until diagArr.length()) {
+                    val line = diagArr.optString(i, "")
+                    val up = line.uppercase()
+                    val isSimEntryLog = (up.contains("SIMULAT") || up.contains("VIRTUAL") || up.contains("SANDBOX") || up.contains("DRY") || up.contains("PAPER_EXEC") || up.contains("SIGNAL") || up.contains("ENTRY")) &&
+                        (up.contains("LONG") || up.contains("SHORT") || up.contains("BUY") || up.contains("SELL"))
+                    if (isSimEntryLog) {
+                        val side = if (up.contains("SHORT") || up.contains("SELL")) "SHORT" else "LONG"
+                        val m = Regex("([A-Z]{2,10})/?USDT").find(up)
+                        if (m != null) {
+                            val norm = "${m.groupValues[1]}USDT"
+                            if (trainedSet.isEmpty() || norm in trainedSet) {
+                                candPairs.add(norm to side)
+                            }
+                        }
+                    }
+                }
+
+                if (candPairs.isEmpty()) {
+                    val sigArr = targetJson.optJSONArray("signals") ?: JSONArray()
+                    for (i in 0 until sigArr.length()) {
+                        val s = sigArr.optJSONObject(i) ?: continue
+                        val rawSym = s.optString("symbol", "").trim()
+                        val norm = rawSym.replace("/", "").uppercase()
+                        val conf = if (s.optInt("confidence_pct", 0) > 0) s.optInt("confidence_pct") else s.optInt("conviction_pct", 0)
+                        val dir = s.optString("direction", s.optString("side", "")).uppercase()
+                        val mtfOk = if (s.has("mtf_aligned")) s.optBoolean("mtf_aligned") else s.optBoolean("aligned_4h", true)
+                        if (norm.isNotBlank() && conf >= 72 && mtfOk && (dir == "LONG" || dir == "SHORT")) {
+                            if (trainedSet.isEmpty() || norm in trainedSet) {
+                                candPairs.add(norm to dir)
+                            }
+                        }
+                    }
+                }
+
+                for ((norm, side) in candPairs) {
+                    if (activeMap.size >= maxOpenPositions) break
+                    if (activeMap.containsKey(norm)) continue
+                    val entry = priceMap[norm] ?: 0.0
+                    if (entry <= 0.0) continue
+                    val baseCap = walletBalanceHint.takeIf { it > 0.0 } ?: 100.0
+                    val margin = (baseCap * (riskPerTradePct / 100.0)).coerceAtLeast(5.0)
+                    val qty = (margin * leverage) / entry
+                    val sl = if (side == "SHORT") entry * (1.0 + slPct / 100.0) else entry * (1.0 - slPct / 100.0)
+                    val tp = if (side == "SHORT") entry * (1.0 - tpPct / 100.0) else entry * (1.0 + tpPct / 100.0)
+                    val dispSym = if (norm.endsWith("USDT") && norm.length > 4) "${norm.removeSuffix("USDT")}/USDT" else norm
+
+                    activeMap[norm] = JSONObject()
+                        .put("symbol", dispSym)
+                        .put("side", side)
+                        .put("entry_price", entry)
+                        .put("mark_price", entry)
+                        .put("leverage", leverage)
+                        .put("qty", qty)
+                        .put("margin", margin)
+                        .put("stop_loss", sl)
+                        .put("take_profit", tp)
+                        .put("opened_at_ms", nowMs)
+                        .put("is_simulated", true)
+                }
+            }
+        }
+
+        // 3. Update live mark prices, compute Unrealized PnL, and auto-close on SL/TP hit
+        val remainingOpen = JSONArray()
+        var totalSimUnrealized = 0.0
+
+        for ((norm, posObj) in activeMap) {
+            val dispSym = posObj.optString("symbol", norm)
+            val side = posObj.optString("side", "LONG").uppercase()
+            val entry = posObj.optDouble("entry_price", 0.0)
+            val mark = (priceMap[norm] ?: posObj.optDouble("mark_price", entry)).let { if (it > 0.0) it else entry }
+            val qty = posObj.optDouble("qty", 0.0)
+            val sl = posObj.optDouble("stop_loss", 0.0)
+            val tp = posObj.optDouble("take_profit", 0.0)
+
+            val pnl = if (side == "SHORT") (entry - mark) * qty else (mark - entry) * qty
+            val hitSl = sl > 0.0 && ((side == "SHORT" && mark >= sl) || (side != "SHORT" && mark <= sl))
+            val hitTp = tp > 0.0 && ((side == "SHORT" && mark <= tp) || (side != "SHORT" && mark >= tp))
+
+            if (hitSl || hitTp) {
+                val exitPx = if (hitSl) sl else tp
+                val realized = if (side == "SHORT") (entry - exitPx) * qty else (exitPx - entry) * qty
+                storedClosed.put(
+                    JSONObject()
+                        .put("symbol", dispSym)
+                        .put("side", side)
+                        .put("entry_price", entry)
+                        .put("exit_price", exitPx)
+                        .put("net_pnl", Math.round(realized * 10000.0) / 10000.0)
+                        .put("close_reason", if (hitSl) "SIMULATED_SL" else "SIMULATED_TP")
+                        .put("closed_at_ms", nowMs)
+                        .put("is_simulated", true)
+                )
+            } else {
+                posObj.put("mark_price", mark)
+                posObj.put("unrealized_pnl", Math.round(pnl * 10000.0) / 10000.0)
+                posObj.put("is_simulated", true)
+                totalSimUnrealized += pnl
+                remainingOpen.put(posObj)
+            }
+        }
+
+        while (storedClosed.length() > 500) {
+            storedClosed.remove(0)
+        }
+        ledger.put("open_positions", remainingOpen)
+        ledger.put("closed_trades", storedClosed)
+        saveSimulatedLiveLedger(ledger)
+
+        if (!liveArmed) {
+            targetJson.put("open_positions", remainingOpen)
+            targetJson.put("positions", remainingOpen)
+            targetJson.put("unrealized_pnl", Math.round(totalSimUnrealized * 10000.0) / 10000.0)
+        }
+        targetJson.put("simulated_period_summaries", buildSimulatedPeriodSummariesJson())
     }
 
     suspend fun executeEngineCycle(
@@ -548,63 +890,142 @@ class BotRuntimeBridge private constructor(context: Context) {
                 config = configObj
             )
         }
+        if (mode == AccountMode.LIVE) {
+            try {
+                syncAndInjectSimulatedLivePositions(
+                    targetJson = tickRes,
+                    isFromEngineTick = true,
+                    leverage = leverage,
+                    maxOpenPositions = maxOpenPositions,
+                    riskPerTradePct = riskPerTradePct,
+                    walletBalanceHint = tickRes.optDouble("wallet_balance", 0.0)
+                )
+            } catch (_: Throwable) {}
+        }
         try {
             val prevKey = "prev_open_syms_${mode.name}"
+            val notifiedOpenKey = "notified_open_fingerprints_${mode.name}"
             val prevRaw = prefs.getString(prevKey, "") ?: ""
-            val prevMap = mutableMapOf<String, String>()
+            val prevMap = mutableMapOf<String, JSONObject>()
             if (prevRaw.isNotBlank()) {
                 val prevArr = JSONArray(prevRaw)
                 for (i in 0 until prevArr.length()) {
                     val o = prevArr.getJSONObject(i)
-                    prevMap[o.optString("symbol")] = "${o.optString("side")} @ ${o.optDouble("entry_price", 0.0)}"
+                    val normSym = o.optString("symbol").replace("/", "").uppercase().trim()
+                    if (normSym.isNotBlank()) {
+                        prevMap[normSym] = o
+                    }
+                }
+            }
+
+            val diagArr = tickRes.optJSONArray("diagnostics") ?: JSONArray()
+            var hasApiErrorThisTick = false
+            for (i in 0 until diagArr.length()) {
+                val dLine = diagArr.optString(i, "")
+                if (dLine.contains("Bybit Wallet API Error", ignoreCase = true) ||
+                    dLine.contains("connection", ignoreCase = true) ||
+                    dLine.contains("timeout", ignoreCase = true)
+                ) {
+                    hasApiErrorThisTick = true
+                    break
                 }
             }
 
             val curArr = tickRes.optJSONArray("positions") ?: JSONArray()
             val curMap = mutableMapOf<String, JSONObject>()
-            val saveArr = JSONArray()
             for (i in 0 until curArr.length()) {
                 val p = curArr.getJSONObject(i)
-                val sym = p.optString("symbol")
-                if (sym.isNotBlank()) {
-                    curMap[sym] = p
-                    saveArr.put(JSONObject().put("symbol", sym).put("side", p.optString("side")).put("entry_price", p.optDouble("entry_price", 0.0)))
+                val rawSym = p.optString("symbol").trim()
+                val normSym = rawSym.replace("/", "").uppercase()
+                if (normSym.isNotBlank()) {
+                    curMap[normSym] = p
                 }
             }
 
-            // Notify newly opened trades
-            for ((sym, p) in curMap) {
-                if (!prevMap.containsKey(sym)) {
-                    val side = p.optString("side", "LONG")
-                    val entry = p.optDouble("entry_price", 0.0)
-                    val lev = p.optInt("leverage", leverage)
+            val baselineSeedKey = "${mode.name}_pos_baseline_seeded_v2"
+            val isBaselineSeeded = prefs.getBoolean(baselineSeedKey, false) && prevRaw.isNotBlank()
+            val positionsVerifiedOk = tickRes.optBoolean("positions_ok", true) && !hasApiErrorThisTick &&
+                (0 until diagArr.length()).none { idx ->
+                    val dl = diagArr.optString(idx, "")
+                    dl.contains("error", ignoreCase = true) ||
+                        dl.contains("failed", ignoreCase = true) ||
+                        dl.contains("exception", ignoreCase = true) ||
+                        dl.contains("unauth", ignoreCase = true) ||
+                        dl.contains("rate limit", ignoreCase = true)
+                }
+
+            val notifiedOpenSet = (prefs.getStringSet(notifiedOpenKey, emptySet()) ?: emptySet()).toMutableSet()
+            val saveArr = JSONArray()
+
+            // Notify newly opened trades ONLY after baseline snapshot is seeded (prevents startup/restore spam)
+            for ((normSym, p) in curMap) {
+                val dispSym = p.optString("symbol", normSym)
+                val side = p.optString("side", "LONG").uppercase()
+                val entry = p.optDouble("entry_price", 0.0)
+                val lev = p.optInt("leverage", leverage)
+                val fp = "${normSym}_${side}_${String.format(java.util.Locale.US, "%.4f", entry)}"
+                saveArr.put(
+                    JSONObject()
+                        .put("symbol", normSym)
+                        .put("disp_symbol", dispSym)
+                        .put("side", side)
+                        .put("entry_price", entry)
+                        .put("miss_count", 0)
+                )
+                if (!isBaselineSeeded) {
+                    notifiedOpenSet.add(fp)
+                } else if (!prevMap.containsKey(normSym) && !notifiedOpenSet.contains(fp) && entry > 0.0) {
+                    notifiedOpenSet.add(fp)
                     com.autonomous.aitrading.service.BotForegroundService.sendAlertNotification(
                         context = appContext,
-                        notifId = ("OPEN_$sym".hashCode() and 0x7FFFFFFF),
-                        title = "${mode.label} Trade Opened: $side $sym",
-                        body = "Entered $side $sym (${lev}x) @ $${String.format(java.util.Locale.US, "%.4f", entry)}"
+                        notifId = ("OPEN_$fp".hashCode() and 0x7FFFFFFF),
+                        title = "${mode.label} Trade Opened: $side $dispSym",
+                        body = "Entered $side $dispSym (${lev}x) @ $${String.format(java.util.Locale.US, "%.4f", entry)}"
                     )
                 }
             }
 
-            // Notify closed trades
-            for ((sym, oldDesc) in prevMap) {
-                if (!curMap.containsKey(sym)) {
-                    com.autonomous.aitrading.service.BotForegroundService.sendAlertNotification(
-                        context = appContext,
-                        notifId = ("CLOSE_$sym".hashCode() and 0x7FFFFFFF),
-                        title = "${mode.label} Trade Closed: $sym",
-                        body = "Position $sym ($oldDesc) has been closed."
-                    )
+            // Notify closed trades ONLY after 4 consecutive verified clean ticks (prevents API/network glitch flip-flops)
+            for ((normSym, oldObj) in prevMap) {
+                if (!curMap.containsKey(normSym)) {
+                    val prevMiss = oldObj.optInt("miss_count", 0)
+                    val nextMiss = if (!positionsVerifiedOk) prevMiss else (prevMiss + 1)
+                    val dispSym = oldObj.optString("disp_symbol", normSym)
+                    val oldSide = oldObj.optString("side", "SHORT")
+                    val oldEntry = oldObj.optDouble("entry_price", 0.0)
+                    if (nextMiss >= 4 && positionsVerifiedOk) {
+                        val fpPrefix = "${normSym}_${oldSide}_"
+                        notifiedOpenSet.removeAll { it.startsWith(fpPrefix) }
+                        com.autonomous.aitrading.service.BotForegroundService.sendAlertNotification(
+                            context = appContext,
+                            notifId = ("CLOSE_$normSym".hashCode() and 0x7FFFFFFF),
+                            title = "${mode.label} Trade Closed: $dispSym",
+                            body = "Position $dispSym ($oldSide @ $oldEntry) has been closed."
+                        )
+                    } else {
+                        saveArr.put(
+                            JSONObject()
+                                .put("symbol", normSym)
+                                .put("disp_symbol", dispSym)
+                                .put("side", oldSide)
+                                .put("entry_price", oldEntry)
+                                .put("miss_count", nextMiss)
+                        )
+                    }
                 }
             }
-            prefs.edit().putString(prevKey, saveArr.toString()).apply()
+
+            prefs.edit()
+                .putBoolean(baselineSeedKey, true)
+                .putString(prevKey, saveArr.toString())
+                .putStringSet(notifiedOpenKey, notifiedOpenSet.toList().takeLast(40).toSet())
+                .apply()
         } catch (_: Exception) {}
         tickRes
     }
 
     suspend fun syncLiveAccountSnapshot(): JSONObject = withContext(Dispatchers.IO) {
-        PythonBotExecutor.fetchLiveSnapshot(
+        val snap = PythonBotExecutor.fetchLiveSnapshot(
             context = appContext,
             liveDir = liveDir,
             modelsDir = modelsDir,
@@ -612,6 +1033,14 @@ class BotRuntimeBridge private constructor(context: Context) {
             apiSecret = getApiSecret(AccountMode.LIVE),
             endpoint = getEndpoint(AccountMode.LIVE)
         )
+        try {
+            syncAndInjectSimulatedLivePositions(
+                targetJson = snap,
+                isFromEngineTick = false,
+                walletBalanceHint = snap.optDouble("wallet_balance", 0.0)
+            )
+        } catch (_: Throwable) {}
+        snap
     }
 
     suspend fun promoteCoinToLiveMaster(symbol: String): JSONObject = withContext(Dispatchers.IO) {
@@ -707,107 +1136,70 @@ class BotRuntimeBridge private constructor(context: Context) {
     suspend fun discoverAndRankOnlineStrategies(
         existingCatalog: List<com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi>
     ): List<com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi> = withContext(Dispatchers.IO) {
-        val freshDiscoveries = listOf(
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "anchored_vwap_reclaim_v3",
-                name = "Anchored VWAP Session Reclaim Pro",
-                timeframe = "1H",
-                description = "Institutional intraday VWAP deviation bounce + volume delta confirmation.",
-                benchmarkWinRatePct = 68.4,
-                sourceFeed = "Live Quant Regime Feed"
-            ),
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "ict_liquidity_sweep_ob",
-                name = "ICT Liquidity Sweep & Orderblock Retest",
-                timeframe = "1H",
-                description = "Captures stop-hunt reversals at swing highs/lows with 4H trend alignment.",
-                benchmarkWinRatePct = 67.2,
-                sourceFeed = "Live Quant Regime Feed"
-            ),
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "keltner_ttm_squeeze_pro",
-                name = "TTM Bollinger-Keltner Volatility Squeeze",
-                timeframe = "1H",
-                description = "Enters high-momentum breakouts immediately after volatility compression release.",
-                benchmarkWinRatePct = 66.5,
-                sourceFeed = "Live Quant Regime Feed"
-            ),
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "london_ny_session_orb",
-                name = "London / NY Session Opening Range Breakout",
-                timeframe = "15M",
-                description = "Trades institutional session opening range expansions on Crypto & Forex majors.",
-                benchmarkWinRatePct = 65.8,
-                sourceFeed = "Live Quant Regime Feed"
-            ),
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "connors_rsi2_trend_pullback",
-                name = "RSI-2 Trend Pullback & EMA200 Filter",
-                timeframe = "1H",
-                description = "High-frequency mean reversion inside strong macro uptrends/downtrends.",
-                benchmarkWinRatePct = 66.9,
-                sourceFeed = "Live Quant Regime Feed"
-            ),
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "cvd_orderflow_absorption",
-                name = "CVD Orderflow & Volume Surge Absorption",
-                timeframe = "15M",
-                description = "Detects aggressive taker absorption and ADX trend continuation.",
-                benchmarkWinRatePct = 65.1,
-                sourceFeed = "Live Quant Regime Feed"
-            ),
-            com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
-                id = "ichimoku_kumo_twist_mtf",
-                name = "Ichimoku Kumo Twist + TK Cross",
-                timeframe = "4H",
-                description = "Multi-session cloud breakout filter designed for swing trend capture.",
-                benchmarkWinRatePct = 64.7,
-                sourceFeed = "Live Quant Regime Feed"
-            )
-        )
-
-        // Benchmark live BTC regime volatility via Python market analyzer
-        val btcInfo = PythonBotExecutor.analyzeMarketSymbols(appContext, listOf("BTC/USDT")).optJSONObject("BTC/USDT")
-        val regimeBonus = if (btcInfo != null && btcInfo.optBoolean("ok", false)) {
-            val movePct = kotlin.math.abs(btcInfo.optDouble("ret24h", 0.0))
-            if (movePct >= 2.0) 1.4 else 0.6
-        } else 0.5
-
-        val merged = LinkedHashMap<String, com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi>()
-        for (item in existingCatalog) merged[item.id] = item
-        for (item in freshDiscoveries) merged[item.id] = item
-
-        merged.values.map { item ->
-            val isBreakoutOrVwap = item.id.contains("vwap") || item.id.contains("squeeze") || item.id.contains("orb") || item.id.contains("donchian")
-            val adjustedWr = (item.benchmarkWinRatePct + if (isBreakoutOrVwap) regimeBonus else (regimeBonus * 0.5))
-                .coerceIn(58.0, 74.5)
-            item.copy(benchmarkWinRatePct = Math.round(adjustedWr * 10.0) / 10.0)
-        }.sortedByDescending { it.benchmarkWinRatePct }.take(25)
+        try {
+            val inArr = JSONArray()
+            existingCatalog.forEach { item ->
+                inArr.put(
+                    JSONObject()
+                        .put("id", item.id)
+                        .put("name", item.name)
+                        .put("timeframe", item.timeframe)
+                        .put("description", item.description)
+                        .put("benchmarkWinRatePct", item.benchmarkWinRatePct)
+                        .put("sourceFeed", item.sourceFeed)
+                )
+            }
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
+            val raw = mod.callAttr("discover_and_rank_online_strategies_json", inArr.toString()).toString()
+            val outArr = JSONArray(raw)
+            val result = mutableListOf<com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi>()
+            for (i in 0 until outArr.length()) {
+                val o = outArr.optJSONObject(i) ?: continue
+                result.add(
+                    com.autonomous.aitrading.model.OnlineStrategyCatalogItemUi(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        timeframe = o.optString("timeframe", "1H"),
+                        description = o.optString("description"),
+                        benchmarkWinRatePct = o.optDouble("benchmarkWinRatePct", 65.0),
+                        sourceFeed = o.optString("sourceFeed", "Live Quant Regime Feed")
+                    )
+                )
+            }
+            if (result.isNotEmpty()) result else existingCatalog
+        } catch (_: Throwable) {
+            existingCatalog
+        }
     }
 
     suspend fun evaluateActiveStrategiesHealth(
         strategies: List<com.autonomous.aitrading.model.StrategyItemUi>
     ): List<com.autonomous.aitrading.model.StrategyItemUi> = withContext(Dispatchers.IO) {
-        val btcInfo = PythonBotExecutor.analyzeMarketSymbols(appContext, listOf("BTC/USDT")).optJSONObject("BTC/USDT")
-        val isLowVolChop = if (btcInfo != null && btcInfo.optBoolean("ok", false)) {
-            kotlin.math.abs(btcInfo.optDouble("ret24h", 0.0)) < 1.35
-        } else false
-
-        strategies.map { strat ->
-            val sid = strat.id.lowercase()
-            val isBreakout = sid.contains("donchian") || sid.contains("breakout") || sid.contains("orb") || sid.contains("turtle")
-            val isScalp = strat.timeframe.equals("15M", ignoreCase = true)
-
-            val reason: String? = when {
-                strat.winRatePct < 56.0 ->
-                    "Underperforming: Win rate (${String.format(java.util.Locale.US, "%.1f", strat.winRatePct)}%) dropped below 56.0% minimum threshold."
-                isLowVolChop && isBreakout ->
-                    "Regime Mismatch: Low-volatility sideways market is causing false breakout whipsaws."
-                isLowVolChop && isScalp && strat.winRatePct < 61.5 ->
-                    "Fee Drag Risk: Tight 15M chop increases taker-fee slippage relative to ATR range."
-                else -> null
+        try {
+            val inArr = JSONArray()
+            strategies.forEach { s ->
+                inArr.put(
+                    JSONObject()
+                        .put("id", s.id)
+                        .put("timeframe", s.timeframe)
+                        .put("winRatePct", s.winRatePct)
+                )
             }
-            strat.copy(underperformingReason = reason)
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
+            val raw = mod.callAttr("evaluate_active_strategies_health_json", inArr.toString()).toString()
+            val outArr = JSONArray(raw)
+            val reasonMap = HashMap<String, String?>()
+            for (i in 0 until outArr.length()) {
+                val o = outArr.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                val r = if (o.isNull("underperformingReason")) null else o.optString("underperformingReason").ifBlank { null }
+                reasonMap[id] = r
+            }
+            strategies.map { s ->
+                if (reasonMap.containsKey(s.id)) s.copy(underperformingReason = reasonMap[s.id]) else s
+            }
+        } catch (_: Throwable) {
+            strategies
         }
     }
 
@@ -817,19 +1209,220 @@ class BotRuntimeBridge private constructor(context: Context) {
         return botFile.exists() && botFile.length() > 0L
     }
 
+
+    suspend fun exportDriveBackupJson(): String = withContext(Dispatchers.IO) {
+        try {
+            val py = com.chaquo.python.Python.getInstance()
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
+            mod.callAttr(
+                "export_full_state_bundle_json",
+                paperDir,
+                liveDir.absolutePath,
+                modelsDir.absolutePath
+            ).toString()
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false).put("error", t.message ?: "Export failed").toString()
+        }
+    }
+
+    suspend fun importDriveBackupJson(bundleJson: String): JSONObject = withContext(Dispatchers.IO) {
+        try {
+            val py = com.chaquo.python.Python.getInstance()
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
+            val raw = mod.callAttr(
+                "import_full_state_bundle_json",
+                appContext.filesDir.absolutePath,
+                bundleJson
+            ).toString()
+            JSONObject(raw)
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false).put("error", t.message ?: "Import failed")
+        }
+    }
+
+    fun getOutdatedGithubFilesLabel(): String =
+        prefs.getString("github_outdated_files_label", "All 5 AI & Bot Python modules")
+            ?: "All 5 AI & Bot Python modules"
+
+    suspend fun syncAllFiveGithubModules(
+        branch: String,
+        secretKey: String
+    ): JSONObject = withContext(Dispatchers.IO) {
+        if (!com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(appContext)) {
+            return@withContext JSONObject()
+                .put("ok", false)
+                .put("error", "Using dummy code \u2022 enter your one-time GitHub activation password in Settings -> GitHub Settings.")
+        }
+        val effectiveKey = secretKey.trim().ifBlank { com.autonomous.aitrading.security.DeviceAccessManager.getSyncedGithubRepoKey(appContext) }
+        val fixedRepoUrl = FIXED_GITHUB_REPO_URL
+        val sharedDir = File(appContext.filesDir, "bot_data/synced_modules").apply { mkdirs() }
+        val allFiveFiles = listOf(
+            "live_bot.py",
+            "paper_bot.py",
+            "ai_regime_copilot.py",
+            "radar_engine.py",
+            "dynamic_bot_runner.py"
+        )
+        val syncedList = mutableListOf<String>()
+        var lastError = ""
+
+        for (fileName in allFiveFiles) {
+            val destDir = when (fileName) {
+                "live_bot.py" -> liveDir
+                "paper_bot.py" -> paperDir
+                else -> sharedDir
+            }
+            val res = PythonBotExecutor.syncGithubFile(appContext, destDir, fixedRepoUrl, branch, effectiveKey, fileName)
+            if (res.optBoolean("ok", false)) {
+                val savedFile = File(destDir, fileName)
+                if (savedFile.exists() && savedFile.length() > 0L) {
+                    if (destDir != sharedDir) {
+                        savedFile.copyTo(File(sharedDir, fileName), overwrite = true)
+                    } else {
+                        savedFile.copyTo(File(paperDir, fileName), overwrite = true)
+                        savedFile.copyTo(File(liveDir, fileName), overwrite = true)
+                    }
+                }
+                val fileSha = try {
+                    if (savedFile.exists() && savedFile.length() > 0L) PythonBotExecutor.computeGitBlobSha1(savedFile.readBytes()) else ""
+                } catch (_: Throwable) { "" }
+                val detectedSha = fileSha.ifBlank { prefs.getString("latest_blob_sha_$fileName", "") ?: "" }
+                if (detectedSha.isNotBlank()) {
+                    prefs.edit()
+                        .putString("latest_blob_sha_$fileName", detectedSha)
+                        .putString("synced_blob_sha_$fileName", detectedSha)
+                        .apply()
+                }
+                syncedList.add(fileName)
+            } else if (fileName == "live_bot.py" || fileName == "paper_bot.py") {
+                lastError = res.optString("error", "Sync failed for $fileName")
+            }
+        }
+
+        PythonBotExecutor.clearModuleCache(appContext)
+        if (syncedList.isNotEmpty()) {
+            val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
+            val ed = prefs.edit().remove("github_outdated_files_label")
+            syncedList.forEach { fn ->
+                ed.putString("shared_mod_status_$fn", "$fn • $stamp")
+            }
+            if (syncedList.size >= 5) {
+                ed.putString("all_five_modules_sync_status", "All 5 AI & Bot codes synced • $stamp")
+            } else {
+                ed.putString("all_five_modules_sync_status", "${syncedList.size}/5 AI & Bot codes synced • $stamp")
+            }
+            ed.apply()
+            markRepoSyncedLatest(AccountMode.LIVE)
+            markRepoSyncedLatest(AccountMode.PAPER)
+        }
+
+        JSONObject().apply {
+            put("ok", syncedList.contains("live_bot.py") || syncedList.contains("paper_bot.py") || syncedList.isNotEmpty())
+            put("synced_modules", JSONArray(syncedList))
+            if (lastError.isNotBlank()) put("error", lastError)
+        }
+    }
+
+    fun getAllFiveModulesSyncStatus(): String {
+        val saved = prefs.getString("all_five_modules_sync_status", "") ?: ""
+        if (saved.isNotBlank()) return saved
+        val paperOk = File(appContext.filesDir, "bot_data/PAPER/paper_bot.py").let { it.exists() && it.length() > 0L }
+        val liveOk = File(appContext.filesDir, "bot_data/LIVE_ACCOUNT/live_bot.py").let { it.exists() && it.length() > 0L }
+        val sharedOk = listOf("ai_regime_copilot.py", "dynamic_bot_runner.py", "radar_engine.py").all { fn ->
+            File(appContext.filesDir, "bot_data/synced_modules/$fn").let { it.exists() && it.length() > 0L }
+        }
+        return if (paperOk && liveOk && sharedOk) {
+            "All 5 AI & Bot codes synced (Paper & Live)"
+        } else {
+            "Ready to sync all 5 AI & Bot codes"
+        }
+    }
+
+    fun getSharedModuleSyncStatus(fileName: String): String {
+        val saved = prefs.getString("shared_mod_status_$fileName", "") ?: ""
+        if (saved.isNotBlank()) return saved
+        val diskFile = File(appContext.filesDir, "bot_data/synced_modules/$fileName")
+        return if (diskFile.exists() && diskFile.length() > 0L) {
+            val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault())
+                .format(java.util.Date(diskFile.lastModified()))
+            "$fileName • $stamp"
+        } else {
+            "App Bundled (Sync Ready)"
+        }
+    }
+
+    suspend fun syncSingleSharedModuleFromGithub(
+        fileName: String,
+        branch: String,
+        secretKey: String
+    ): JSONObject = withContext(Dispatchers.IO) {
+        if (!com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(appContext)) {
+            return@withContext JSONObject()
+                .put("ok", false)
+                .put("error", "Using dummy code \u2022 enter your one-time GitHub activation password in Settings -> GitHub Settings.")
+        }
+        val sharedDir = File(appContext.filesDir, "bot_data/synced_modules").apply { mkdirs() }
+        val res = PythonBotExecutor.syncGithubFile(
+            appContext,
+            sharedDir,
+            FIXED_GITHUB_REPO_URL,
+            branch.ifBlank { "main" },
+            secretKey,
+            fileName
+        )
+        if (res.optBoolean("ok", false)) {
+            val savedFile = File(sharedDir, fileName)
+            if (savedFile.exists() && savedFile.length() > 0L) {
+                savedFile.copyTo(File(paperDir, fileName), overwrite = true)
+                savedFile.copyTo(File(liveDir, fileName), overwrite = true)
+            }
+            val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
+            val statusStr = "$fileName • $stamp"
+            val fileSha = try {
+                if (savedFile.exists() && savedFile.length() > 0L) PythonBotExecutor.computeGitBlobSha1(savedFile.readBytes()) else ""
+            } catch (_: Throwable) { "" }
+            val detectedSha = fileSha.ifBlank { prefs.getString("latest_blob_sha_$fileName", "") ?: "" }
+            val ed = prefs.edit().putString("shared_mod_status_$fileName", statusStr)
+            if (detectedSha.isNotBlank()) {
+                ed.putString("latest_blob_sha_$fileName", detectedSha)
+                ed.putString("synced_blob_sha_$fileName", detectedSha)
+            }
+            ed.apply()
+            PythonBotExecutor.clearModuleCache(appContext)
+            res.put("status_label", statusStr)
+        }
+        res
+    }
+
     suspend fun syncPrivateGithub(
         mode: AccountMode,
         repoUrl: String,
         branch: String,
         secretKey: String
-    ): JSONObject = withContext(Dispatchers.IO) {
-        val fixedRepoUrl = FIXED_GITHUB_REPO_URL
-        val targetDir = if (mode == AccountMode.LIVE) liveDir else paperDir
-        val expectedFile = getExpectedBotFileName(mode)
-        PythonBotExecutor.syncGithubFile(appContext, targetDir, fixedRepoUrl, branch, secretKey, expectedFile)
+    ): JSONObject = syncAllFiveGithubModules(branch, secretKey)
+
+    
+    fun isForexPairSymbol(symbol: String): Boolean {
+        val clean = symbol.replace("/", "").replace("-", "").replace("_", "").trim().uppercase()
+        val forexLinear = setOf("EURUSDUSDT", "GBPUSDUSDT", "USDJPYUSDT", "AUDUSDUSDT", "USDCADUSDT", "XAUUSDT", "XAGUSDT", "XAUTUSDT")
+        if (clean in forexLinear) return true
+        val fxBases = setOf("EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF")
+        return clean.length == 6 && clean.substring(0, 3) in fxBases && clean.substring(3, 6) in (fxBases + "USD")
     }
 
-        fun saveFullAccountConfig(mode: AccountMode, state: com.autonomous.aitrading.model.AccountState) {
+    private fun filterRadarByMarketToggles(
+        mode: AccountMode,
+        signals: List<com.autonomous.aitrading.model.MlSignalCandidateUi>
+    ): List<com.autonomous.aitrading.model.MlSignalCandidateUi> {
+        val cryptoOn = prefs.getBoolean("${mode.name}_crypto_enabled", true)
+        val forexOn = prefs.getBoolean("${mode.name}_forex_enabled", false)
+        return signals.filter { sig ->
+            val isFx = isForexPairSymbol(sig.symbol)
+            (isFx && forexOn) || (!isFx && cryptoOn)
+        }
+    }
+
+    fun saveFullAccountConfig(mode: AccountMode, state: com.autonomous.aitrading.model.AccountState) {
         prefs.edit()
             .putInt("${mode.name}_leverage", state.leverage)
             .putInt("${mode.name}_max_pos", state.maxOpenPositions)
@@ -840,6 +1433,8 @@ class BotRuntimeBridge private constructor(context: Context) {
             .putBoolean("${mode.name}_liquidity_filter", state.orderbookLiquidityFilter)
             .putBoolean("${mode.name}_crypto_enabled", state.cryptoEnabled)
             .putBoolean("${mode.name}_forex_enabled", state.forexEnabled)
+            .putBoolean("market_crypto_${mode.name}", state.cryptoEnabled)
+            .putBoolean("market_forex_${mode.name}", state.forexEnabled)
             .putInt("${mode.name}_auto_retrain_days", state.autoRetrainDays)
             .putBoolean("${mode.name}_live_orders_armed", state.liveOrdersArmed)
             .apply()
@@ -885,9 +1480,25 @@ class BotRuntimeBridge private constructor(context: Context) {
 
     fun getGitHubConfig(mode: AccountMode): com.autonomous.aitrading.model.GitHubRepoConfigUi {
         val branch = prefs.getString("${mode.name}_gh_branch", "main") ?: "main"
-        val secret = prefs.getString("${mode.name}_gh_secret", "") ?: ""
-        val defaultStatus = "Connected & Actively Used by ${mode.label} Engine"
-        val status = prefs.getString("${mode.name}_gh_status", defaultStatus) ?: defaultStatus
+        val secret = (prefs.getString("${mode.name}_gh_secret", "") ?: "").ifBlank { com.autonomous.aitrading.security.DeviceAccessManager.getSyncedGithubRepoKey(appContext) }
+        val expectedFile = getExpectedBotFileName(mode)
+        val botFile = File(if (mode == AccountMode.LIVE) liveDir else paperDir, expectedFile)
+        val savedStatus = (prefs.getString("${mode.name}_gh_status", "") ?: "").replace(" \u2022 ", " \u2022 ")
+        val status = if (savedStatus.startsWith(expectedFile) && savedStatus.contains("\u2022")) {
+            savedStatus.also { formatted ->
+                prefs.edit().putString("${mode.name}_gh_status", formatted).apply()
+            }
+        } else if (botFile.exists() && botFile.length() > 2000L) {
+            val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault())
+                .format(java.util.Date(botFile.lastModified()))
+            "$expectedFile \u2022 $stamp".also { formatted ->
+                prefs.edit().putString("${mode.name}_gh_status", formatted).apply()
+            }
+        } else if (savedStatus.isNotBlank()) {
+            savedStatus
+        } else {
+            "Using dummy code \u2014 sync real codes via GitHub"
+        }
         return com.autonomous.aitrading.model.GitHubRepoConfigUi(
             repoUrl = FIXED_GITHUB_REPO_URL,
             branch = branch,
@@ -905,34 +1516,92 @@ class BotRuntimeBridge private constructor(context: Context) {
 
     suspend fun checkForFixedRepoUpdates(): List<AccountMode> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val outdatedModes = mutableListOf<AccountMode>()
+        val outdatedFiles = mutableListOf<String>()
         val token = (prefs.getString("LIVE_gh_secret", "") ?: "")
             .ifBlank { prefs.getString("PAPER_gh_secret", "") ?: "" }
+            .ifBlank { com.autonomous.aitrading.security.DeviceAccessManager.getSyncedGithubRepoKey(appContext) }
+            .trim()
+        val branch = (prefs.getString("LIVE_gh_branch", "main") ?: "main").trim().ifBlank { "main" }
 
-        for (mode in AccountMode.entries) {
+        val allFiveFiles = listOf(
+            "live_bot.py",
+            "paper_bot.py",
+            "ai_regime_copilot.py",
+            "dynamic_bot_runner.py",
+            "radar_engine.py"
+        )
+
+        for (fileName in allFiveFiles) {
             try {
-                val fileName = getExpectedBotFileName(mode)
-                val branch = prefs.getString("${mode.name}_gh_branch", "main")?.ifBlank { "main" } ?: "main"
-                val url = java.net.URL("https://api.github.com/repos/rebelpavan8941-ctrl/App/commits?path=$fileName&sha=$branch&per_page=1")
-                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    setRequestProperty("Accept", "application/vnd.github.v3+json")
-                    setRequestProperty("User-Agent", "AutonomousAITrading")
-                    if (token.isNotBlank()) {
-                        setRequestProperty("Authorization", "Bearer $token")
+                var detectedBlobSha = ""
+                // Primary check: raw.githubusercontent.com with cache-buster (zero REST API rate-limit usage)
+                try {
+                    val rawUrl = java.net.URL("https://raw.githubusercontent.com/rebelpavan8941-ctrl/App/$branch/$fileName?t=${System.currentTimeMillis()}")
+                    val rConn = (rawUrl.openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        useCaches = false
+                        setRequestProperty("Accept", "text/plain")
+                        setRequestProperty("User-Agent", "AutonomousAITrading-Android")
+                        setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                        setRequestProperty("Pragma", "no-cache")
+                        if (token.isNotBlank() && !token.contains("?") && !token.contains("*")) {
+                            val authScheme = if (token.startsWith("github_pat_")) "Bearer" else "token"
+                            setRequestProperty("Authorization", "$authScheme $token")
+                        }
+                    }
+                    if (rConn.responseCode in 200..299) {
+                        val rawBytes = rConn.inputStream.use { it.readBytes() }
+                        val preview = String(rawBytes, Charsets.UTF_8).trimStart()
+                        if (preview.isNotEmpty() && !preview.startsWith("<!DOCTYPE") && !preview.startsWith("<html")) {
+                            detectedBlobSha = PythonBotExecutor.computeGitBlobSha1(rawBytes)
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                // Fallback check: GitHub Contents API if raw CDN was unreachable
+                if (detectedBlobSha.isBlank()) {
+                    val contentUrl = java.net.URL("https://api.github.com/repos/rebelpavan8941-ctrl/App/contents/$fileName?ref=$branch")
+                    val cConn = (contentUrl.openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        useCaches = false
+                        setRequestProperty("Accept", "application/vnd.github+json")
+                        setRequestProperty("User-Agent", "AutonomousAITrading-Android")
+                        setRequestProperty("Cache-Control", "no-cache")
+                        if (token.isNotBlank() && !token.contains("?") && !token.contains("*")) {
+                            val authScheme = if (token.startsWith("github_pat_")) "Bearer" else "token"
+                            setRequestProperty("Authorization", "$authScheme $token")
+                        }
+                    }
+                    if (cConn.responseCode in 200..299) {
+                        val obj = org.json.JSONObject(cConn.inputStream.bufferedReader().use { it.readText() })
+                        detectedBlobSha = obj.optString("sha", "")
                     }
                 }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val arr = org.json.JSONArray(body)
-                    if (arr.length() > 0) {
-                        val sha = arr.getJSONObject(0).optString("sha", "")
-                        if (sha.isNotBlank()) {
-                            prefs.edit().putString("${mode.name}_latest_detected_sha", sha).apply()
-                            val syncedSha = prefs.getString("${mode.name}_synced_repo_sha", "") ?: ""
-                            if (syncedSha != sha) {
-                                outdatedModes.add(mode)
+
+                if (detectedBlobSha.isNotBlank()) {
+                    prefs.edit().putString("latest_blob_sha_$fileName", detectedBlobSha).apply()
+                    if (fileName == "live_bot.py") {
+                        prefs.edit().putString("LIVE_latest_detected_sha", detectedBlobSha).apply()
+                    } else if (fileName == "paper_bot.py") {
+                        prefs.edit().putString("PAPER_latest_detected_sha", detectedBlobSha).apply()
+                    }
+
+                    val activeShas = PythonBotExecutor.getActiveModuleBlobShas(appContext, fileName)
+                    val storedSha = prefs.getString("synced_blob_sha_$fileName", "") ?: ""
+                    val isUpToDate = (detectedBlobSha in activeShas) || (storedSha == detectedBlobSha && activeShas.isNotEmpty())
+
+                    if (!isUpToDate) {
+                        outdatedFiles.add(fileName)
+                        when (fileName) {
+                            "live_bot.py" -> if (AccountMode.LIVE !in outdatedModes) outdatedModes.add(AccountMode.LIVE)
+                            "paper_bot.py" -> if (AccountMode.PAPER !in outdatedModes) outdatedModes.add(AccountMode.PAPER)
+                            else -> {
+                                if (AccountMode.LIVE !in outdatedModes) outdatedModes.add(AccountMode.LIVE)
+                                if (AccountMode.PAPER !in outdatedModes) outdatedModes.add(AccountMode.PAPER)
                             }
                         }
                     }
@@ -940,10 +1609,48 @@ class BotRuntimeBridge private constructor(context: Context) {
             } catch (_: Exception) {
             }
         }
+
+        if (outdatedFiles.isNotEmpty()) {
+            prefs.edit().putString("github_outdated_files_label", outdatedFiles.joinToString(", ")).apply()
+        } else {
+            prefs.edit().remove("github_outdated_files_label").apply()
+        }
         outdatedModes
     }
 
+    fun onNetworkInterfaceChanged() {
+        try {
+            if (!com.chaquo.python.Python.isStarted()) return
+            val py = com.chaquo.python.Python.getInstance()
+            try { PythonBotExecutor.getSyncedOrBundledModule(appContext, "dynamic_bot_runner").callAttr("reset_network_pools", true) } catch (_: Throwable) {}
+            try { PythonBotExecutor.getSyncedOrBundledModule(appContext, "radar_engine").callAttr("reset_network_pools") } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
+    }
+
+    private fun isTransientNetworkSwitchError(message: String): Boolean {
+        val m = message.lowercase()
+        val isNetErr = m.contains("errno 101") ||
+            m.contains("network is unreachable") ||
+            m.contains("newconnectionerror") ||
+            m.contains("nameresolutionerror") ||
+            m.contains("temporary failure in name resolution") ||
+            m.contains("connection aborted") ||
+            m.contains("remotedisconnected") ||
+            (m.contains("max retries exceeded") && m.contains("by"))
+        if (!isNetErr) return false
+        val sinceSwitchMs = System.currentTimeMillis() - com.autonomous.aitrading.service.BotForegroundService.lastNetworkSwitchMs
+        return sinceSwitchMs in 0..15000L
+    }
+
     fun queueDeferredError(mode: AccountMode, source: String, message: String) {
+        if (message.contains("_tmp_live_") && message.contains("No such file or directory")) {
+            return
+        }
+        if (isTransientNetworkSwitchError(message)) {
+            onNetworkInterfaceChanged()
+            android.util.Log.w("AutonomousAITrading", "Suppressed transient network-handover error [$source]: $message")
+            return
+        }
         prefs.edit()
             .putString("deferred_err_mode", mode.name)
             .putString("deferred_err_source", source)
@@ -1020,23 +1727,51 @@ class BotRuntimeBridge private constructor(context: Context) {
                 if (entryObj != null || normSym.contains("/")) {
                     extractedCoins.add(normSym)
 
-                    val wr = (entryObj?.optDouble("win_rate_pct", Double.NaN)?.takeIf { !it.isNaN() }
-                        ?: cfgObj?.optDouble("win_rate_pct", Double.NaN)?.takeIf { !it.isNaN() }
-                        ?: entryObj?.optDouble("win_rate", Double.NaN)?.takeIf { !it.isNaN() }?.let { if (it <= 1.0) it * 100.0 else it }
-                        ?: cfgObj?.optDouble("win_rate", Double.NaN)?.takeIf { !it.isNaN() }?.let { if (it <= 1.0) it * 100.0 else it }
-                        ?: 0.0)
+                    val metricsObj = entryObj?.optJSONObject("metrics")
+                        ?: entryObj?.optJSONObject("stats")
+                        ?: entryObj?.optJSONObject("backtest")
+                        ?: cfgObj?.optJSONObject("metrics")
+                        ?: cfgObj?.optJSONObject("stats")
+
+                    fun extractPct(vararg objs: JSONObject?): Double? {
+                        val keysToCheck = listOf("win_rate_pct", "accuracy_pct", "win_rate", "accuracy", "val_accuracy", "test_accuracy", "oos_win_rate")
+                        for (o in objs) {
+                            if (o == null) continue
+                            for (k in keysToCheck) {
+                                if (o.has(k)) {
+                                    val v = o.optDouble(k, Double.NaN)
+                                    if (!v.isNaN() && v > 0.0) return if (v <= 1.0) v * 100.0 else v
+                                }
+                            }
+                        }
+                        return null
+                    }
+
+                    fun extractPnl(vararg objs: JSONObject?): Double? {
+                        val pnlKeys = listOf("net_pnl", "net_pnl_usdt", "total_net_pnl", "coins_net_pnl", "total_pnl", "profit_usdt", "backtest_pnl", "pnl")
+                        for (o in objs) {
+                            if (o == null) continue
+                            for (k in pnlKeys) {
+                                if (o.has(k)) {
+                                    val v = o.optDouble(k, Double.NaN)
+                                    if (!v.isNaN()) return v
+                                }
+                            }
+                        }
+                        return null
+                    }
+
+                    val wr = extractPct(entryObj, cfgObj, metricsObj, root) ?: 0.0
 
                     val pf = (entryObj?.optDouble("profit_factor", Double.NaN)?.takeIf { !it.isNaN() }
                         ?: cfgObj?.optDouble("profit_factor", Double.NaN)?.takeIf { !it.isNaN() }
+                        ?: metricsObj?.optDouble("profit_factor", Double.NaN)?.takeIf { !it.isNaN() }
                         ?: entryObj?.optDouble("pf", Double.NaN)?.takeIf { !it.isNaN() }
                         ?: 0.0)
 
-                    val coinPnlVal = when {
-                        entryObj?.has("net_pnl") == true -> { hasNetPnlField = true; entryObj.optDouble("net_pnl", 0.0) }
-                        cfgObj?.has("net_pnl") == true -> { hasNetPnlField = true; cfgObj.optDouble("net_pnl", 0.0) }
-                        entryObj?.has("pnl") == true -> { hasNetPnlField = true; entryObj.optDouble("pnl", 0.0) }
-                        cfgObj?.has("pnl") == true -> { hasNetPnlField = true; cfgObj.optDouble("pnl", 0.0) }
-                        else -> Double.NaN
+                    val coinPnlVal = extractPnl(entryObj, cfgObj, metricsObj) ?: Double.NaN
+                    if (!coinPnlVal.isNaN()) {
+                        hasNetPnlField = true
                     }
                     if (!coinPnlVal.isNaN()) {
                         totalModelNetPnl += coinPnlVal
@@ -1159,21 +1894,139 @@ class BotRuntimeBridge private constructor(context: Context) {
         return prefs.getFloat("${mode.name}_imported_model_net_pnl", 0f).toDouble()
     }
 
-    fun saveLiveReportsResetTimestamp(epochMs: Long) {
-        prefs.edit().putLong("live_reports_reset_epoch_ms", epochMs).apply()
-        val f = java.io.File(appContext.filesDir, "bot_data/LIVE_ACCOUNT/reports_reset_ts.txt")
-        f.parentFile?.mkdirs()
-        f.writeText(epochMs.toString())
+    fun saveLiveReportsResetTimestamp(epochMs: Long, period: String = "Overall") {
+        val normPeriod = period.trim().lowercase()
+        val resetsFile = java.io.File(appContext.filesDir, "bot_data/LIVE_ACCOUNT/report_resets.json")
+        resetsFile.parentFile?.mkdirs()
+        val obj = try {
+            if (resetsFile.exists()) org.json.JSONObject(resetsFile.readText(Charsets.UTF_8)) else org.json.JSONObject()
+        } catch (_: Throwable) {
+            org.json.JSONObject()
+        }
+
+        val ed = prefs.edit()
+        when (normPeriod) {
+            "weekly" -> {
+                ed.putLong("live_reports_weekly_reset_ms", epochMs)
+                obj.put("weekly_reset_ms", epochMs)
+            }
+            "monthly" -> {
+                ed.putLong("live_reports_monthly_reset_ms", epochMs)
+                obj.put("monthly_reset_ms", epochMs)
+            }
+            "yearly" -> {
+                ed.putLong("live_reports_yearly_reset_ms", epochMs)
+                obj.put("yearly_reset_ms", epochMs)
+            }
+            else -> {
+                ed.putLong("live_reports_reset_epoch_ms", epochMs)
+                ed.putLong("live_reports_weekly_reset_ms", epochMs)
+                ed.putLong("live_reports_monthly_reset_ms", epochMs)
+                ed.putLong("live_reports_yearly_reset_ms", epochMs)
+                obj.put("overall_reset_ms", epochMs)
+                obj.put("weekly_reset_ms", epochMs)
+                obj.put("monthly_reset_ms", epochMs)
+                obj.put("yearly_reset_ms", epochMs)
+                val legacyFile = java.io.File(appContext.filesDir, "bot_data/LIVE_ACCOUNT/reports_reset_ts.txt")
+                legacyFile.writeText(epochMs.toString())
+            }
+        }
+        ed.apply()
+        resetsFile.writeText(obj.toString(2), Charsets.UTF_8)
+
+        try {
+            appContext.getSharedPreferences("autonomous_reports_cache", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .remove("cached_live_period_summaries")
+                .remove("cached_live_closed_summary")
+                .apply()
+        } catch (_: Throwable) {}
     }
 
-    fun checkAndApplyScheduledIstReportResets(currentAttributions: List<com.autonomous.aitrading.model.CoinAttributionUi>): Pair<String, String>? {
+    fun getPeriodResetTimestampsMs(): Map<String, Long> {
+        val istZone = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+        val cal = java.util.Calendar.getInstance(istZone)
+
+        val weekCal = (cal.clone() as java.util.Calendar).apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+            val dow = get(java.util.Calendar.DAY_OF_WEEK)
+            val daysSinceMon = if (dow == java.util.Calendar.SUNDAY) 6 else (dow - java.util.Calendar.MONDAY)
+            add(java.util.Calendar.DAY_OF_MONTH, -daysSinceMon)
+        }
+        val monthCal = (cal.clone() as java.util.Calendar).apply {
+            set(java.util.Calendar.DAY_OF_MONTH, 1)
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val yearCal = (cal.clone() as java.util.Calendar).apply {
+            set(java.util.Calendar.MONTH, java.util.Calendar.JANUARY)
+            set(java.util.Calendar.DAY_OF_MONTH, 1)
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+
+        val mOverall = prefs.getLong("live_reports_reset_epoch_ms", 0L)
+        val mWeek = prefs.getLong("live_reports_weekly_reset_ms", 0L)
+        val mMonth = prefs.getLong("live_reports_monthly_reset_ms", 0L)
+        val mYear = prefs.getLong("live_reports_yearly_reset_ms", 0L)
+
+        return mapOf(
+            "Weekly" to maxOf(weekCal.timeInMillis, mWeek, mOverall),
+            "Monthly" to maxOf(monthCal.timeInMillis, mMonth, mOverall),
+            "Yearly" to maxOf(yearCal.timeInMillis, mYear, mOverall),
+            "Overall" to mOverall
+        )
+    }
+
+    private fun computeCompletedPeriodSnapshotText(startMs: Long, endMs: Long): String {
+        return try {
+            val histFile = java.io.File(appContext.filesDir, "bot_data/LIVE_ACCOUNT/live_reports_history.json")
+            if (!histFile.exists()) return "Closing Snapshot: 0 closed trades in the completed period."
+            val root = org.json.JSONObject(histFile.readText(Charsets.UTF_8))
+            val arr = root.optJSONArray("trades") ?: return "Closing Snapshot: 0 closed trades in the completed period."
+            var trades = 0
+            var wins = 0
+            var netPnl = 0.0
+            val coinCounts = linkedMapOf<String, Int>()
+            for (i in 0 until arr.length()) {
+                val t = arr.optJSONObject(i) ?: continue
+                if (t.optBoolean("virtual", false)) continue
+                val ts = t.optLong("closed_at_ms", 0L)
+                if (ts <= 0L || ts < startMs || ts >= endMs) continue
+                val pnl = t.optDouble("net_pnl", 0.0)
+                val sym = t.optString("symbol", "")
+                trades++
+                if (pnl >= 0.0) wins++
+                netPnl += pnl
+                if (sym.isNotBlank()) coinCounts[sym] = (coinCounts[sym] ?: 0) + 1
+            }
+            if (trades == 0) {
+                "Closing Snapshot: 0 closed trades in the completed period."
+            } else {
+                val wr = (wins * 100.0) / trades
+                val topCoins = coinCounts.entries.joinToString(", ") { "${it.key} (${it.value})" }
+                "Closing Snapshot: $trades closed trades \u2022 Net PnL ${String.format(java.util.Locale.US, "%+.4f", netPnl)} USDT \u2022 Win Rate ${String.format(java.util.Locale.US, "%.1f", wr)}%\nCoins Traded: $topCoins"
+            }
+        } catch (_: Throwable) {
+            "Closing Snapshot: Period completed and archived to Overall."
+        }
+    }
+
+    fun checkAndApplyScheduledIstReportResets(currentAttributions: List<com.autonomous.aitrading.model.CoinAttributionUi> = emptyList()): Pair<String, String>? {
         return try {
             val istZone = java.util.TimeZone.getTimeZone("Asia/Kolkata")
             val cal = java.util.Calendar.getInstance(istZone)
             val nowMs = System.currentTimeMillis()
 
-            // Most recent Sunday 12:00 AM IST (start of Monday IST = end of Sunday night IST)
-            val sunCal = (cal.clone() as java.util.Calendar).apply {
+            // Sunday night 12:00 AM IST (= Monday 00:00:00 IST)
+            val weekCal = (cal.clone() as java.util.Calendar).apply {
                 set(java.util.Calendar.HOUR_OF_DAY, 0)
                 set(java.util.Calendar.MINUTE, 0)
                 set(java.util.Calendar.SECOND, 0)
@@ -1182,22 +2035,26 @@ class BotRuntimeBridge private constructor(context: Context) {
                 val daysSinceMon = if (dow == java.util.Calendar.SUNDAY) 6 else (dow - java.util.Calendar.MONDAY)
                 add(java.util.Calendar.DAY_OF_MONTH, -daysSinceMon)
             }
-            val weekBoundaryMs = sunCal.timeInMillis
-            val weekTag = java.text.SimpleDateFormat("yyyy-'W'ww", java.util.Locale.US).apply { timeZone = istZone }.format(sunCal.time)
+            val weekBoundaryMs = weekCal.timeInMillis
+            val prevWeekBoundaryMs = weekBoundaryMs - 7L * 24L * 60L * 60L * 1000L
+            val weekTag = java.text.SimpleDateFormat("yyyy-'W'ww", java.util.Locale.US).apply { timeZone = istZone }.format(weekCal.time)
 
-            // Calendar month start 12:00 AM IST (end of prior calendar month)
-            val monCal = (cal.clone() as java.util.Calendar).apply {
+            // Month end last day night 12:00 AM IST (= 1st of new month 00:00:00 IST)
+            val monthCal = (cal.clone() as java.util.Calendar).apply {
                 set(java.util.Calendar.DAY_OF_MONTH, 1)
                 set(java.util.Calendar.HOUR_OF_DAY, 0)
                 set(java.util.Calendar.MINUTE, 0)
                 set(java.util.Calendar.SECOND, 0)
                 set(java.util.Calendar.MILLISECOND, 0)
             }
-            val monthBoundaryMs = monCal.timeInMillis
-            val monthTag = java.text.SimpleDateFormat("yyyy-MM", java.util.Locale.US).apply { timeZone = istZone }.format(monCal.time)
+            val monthBoundaryMs = monthCal.timeInMillis
+            val prevMonthBoundaryMs = (monthCal.clone() as java.util.Calendar).apply {
+                add(java.util.Calendar.MONTH, -1)
+            }.timeInMillis
+            val monthTag = java.text.SimpleDateFormat("yyyy-MM", java.util.Locale.US).apply { timeZone = istZone }.format(monthCal.time)
 
-            // Calendar year start 12:00 AM IST (end of Dec 31 night IST)
-            val yrCal = (cal.clone() as java.util.Calendar).apply {
+            // Year end Dec 31 night 12:00 AM IST (= Jan 1 of new year 00:00:00 IST)
+            val yearCal = (cal.clone() as java.util.Calendar).apply {
                 set(java.util.Calendar.MONTH, java.util.Calendar.JANUARY)
                 set(java.util.Calendar.DAY_OF_MONTH, 1)
                 set(java.util.Calendar.HOUR_OF_DAY, 0)
@@ -1205,22 +2062,28 @@ class BotRuntimeBridge private constructor(context: Context) {
                 set(java.util.Calendar.SECOND, 0)
                 set(java.util.Calendar.MILLISECOND, 0)
             }
-            val yearBoundaryMs = yrCal.timeInMillis
-            val yearTag = java.text.SimpleDateFormat("yyyy", java.util.Locale.US).apply { timeZone = istZone }.format(yrCal.time)
+            val yearBoundaryMs = yearCal.timeInMillis
+            val prevYearBoundaryMs = (yearCal.clone() as java.util.Calendar).apply {
+                add(java.util.Calendar.YEAR, -1)
+            }.timeInMillis
+            val yearTag = java.text.SimpleDateFormat("yyyy", java.util.Locale.US).apply { timeZone = istZone }.format(yearCal.time)
 
-            val triggered = mutableListOf<Pair<String, Long>>()
+            val triggered = mutableListOf<Triple<String, Long, Long>>()
             val lastWeekTag = prefs.getString("ist_report_last_week_tag", "") ?: ""
             val lastMonthTag = prefs.getString("ist_report_last_month_tag", "") ?: ""
             val lastYearTag = prefs.getString("ist_report_last_year_tag", "") ?: ""
 
             if (lastWeekTag.isNotEmpty() && lastWeekTag != weekTag && nowMs >= weekBoundaryMs) {
-                triggered.add("Weekly Report Auto-Reset (Sunday Night 12:00 AM IST)" to weekBoundaryMs)
+                triggered.add(Triple("Weekly Report Auto-Reset (Sunday Night 12:00 AM IST)", prevWeekBoundaryMs, weekBoundaryMs))
+                saveLiveReportsResetTimestamp(weekBoundaryMs, "Weekly")
             }
             if (lastMonthTag.isNotEmpty() && lastMonthTag != monthTag && nowMs >= monthBoundaryMs) {
-                triggered.add("Monthly Report Auto-Reset (Calendar Month End 12:00 AM IST)" to monthBoundaryMs)
+                triggered.add(Triple("Monthly Report Auto-Reset (Month End 12:00 AM IST)", prevMonthBoundaryMs, monthBoundaryMs))
+                saveLiveReportsResetTimestamp(monthBoundaryMs, "Monthly")
             }
             if (lastYearTag.isNotEmpty() && lastYearTag != yearTag && nowMs >= yearBoundaryMs) {
-                triggered.add("Yearly Report Auto-Reset (Dec 31 Night 12:00 AM IST)" to yearBoundaryMs)
+                triggered.add(Triple("Yearly Report Auto-Reset (Dec 31 Night 12:00 AM IST)", prevYearBoundaryMs, yearBoundaryMs))
+                saveLiveReportsResetTimestamp(yearBoundaryMs, "Yearly")
             }
 
             prefs.edit()
@@ -1230,25 +2093,24 @@ class BotRuntimeBridge private constructor(context: Context) {
                 .apply()
 
             if (triggered.isNotEmpty()) {
-                val maxCutoff = maxOf(triggered.maxOf { it.second }, getLiveReportsResetTimestamp())
-                saveLiveReportsResetTimestamp(maxCutoff)
-
-                val liveCoins = currentAttributions.filter { it.account == AccountMode.LIVE && it.trades > 0 }
-                val totalTrades = liveCoins.sumOf { it.trades }
-                val netPnl = liveCoins.sumOf { it.realizedPnl }
-                val avgWr = if (liveCoins.isNotEmpty()) liveCoins.map { it.winRatePct }.average() else 0.0
-                val summaryLine = if (totalTrades > 0) {
-                    "Closing Snapshot: $totalTrades closed trades • Net PnL ${String.format(java.util.Locale.US, "%+.4f", netPnl)} USDT • Avg Win Rate ${String.format(java.util.Locale.US, "%.1f", avgWr)}%"
-                } else {
-                    "Closing Snapshot: 0 closed trades in the completed period."
-                }
-                val body = triggered.joinToString("\n• ", prefix = "• ") { it.first } +
-                    "\n\nYour report is getting reset for the new IST period.\n$summaryLine"
+                val earliestPrevStart = triggered.minOf { it.second }
+                val latestBoundary = triggered.maxOf { it.third }
+                val snapshotText = computeCompletedPeriodSnapshotText(earliestPrevStart, latestBoundary)
+                val body = triggered.joinToString("\n? ", prefix = "? ") { it.first } +
+                    "\n\nYour period report & per-coin list have been reset to 0 for the new IST cycle (Overall lifetime history preserved).\n\n$snapshotText"
                 val title = if (triggered.size > 1) "Scheduled IST Reports Auto-Reset" else triggered.first().first
                 prefs.edit()
                     .putString("pending_report_reset_popup_title", title)
                     .putString("pending_report_reset_popup_body", body)
                     .apply()
+                try {
+                    com.autonomous.aitrading.service.BotForegroundService.sendAlertNotification(
+                        context = appContext,
+                        notifId = 9942,
+                        title = title,
+                        body = snapshotText
+                    )
+                } catch (_: Throwable) {}
             }
 
             val pTitle = prefs.getString("pending_report_reset_popup_title", "") ?: ""
@@ -1279,9 +2141,25 @@ class BotRuntimeBridge private constructor(context: Context) {
     private val _liveModelVersionFlow = kotlinx.coroutines.flow.MutableStateFlow("NONE (0 Coins)")
     val liveModelVersionFlow: kotlinx.coroutines.flow.StateFlow<String> = _liveModelVersionFlow
 
+    private fun isInProgressCopilotStatus(txt: String): Boolean {
+        return txt.contains("running", ignoreCase = true) ||
+            txt.contains("training Paper ML", ignoreCase = true) ||
+            txt.contains("Scanning & training", ignoreCase = true) ||
+            txt.contains("Executing synced GitHub", ignoreCase = true)
+    }
+
     private val _aiCopilotStatusFlow = kotlinx.coroutines.flow.MutableStateFlow(
-        prefs.getString("ai_copilot_status_text", "AI Copilot active — monitors 0-coin Live model, 4H schedule & trend changes.")
-            ?: "AI Copilot active"
+        run {
+            val saved = prefs.getString("ai_copilot_status_text", "AI Copilot active — monitors 0-coin Live model, 4H schedule & trend changes.")
+                ?: "AI Copilot active"
+            if (isInProgressCopilotStatus(saved)) {
+                val recovered = "AI Copilot active — ready (tap Run Agentic AI Now to train)"
+                prefs.edit().putString("ai_copilot_status_text", recovered).apply()
+                recovered
+            } else {
+                saved
+            }
+        }
     )
     val aiCopilotStatusFlow: kotlinx.coroutines.flow.StateFlow<String> = _aiCopilotStatusFlow
 
@@ -1300,11 +2178,21 @@ class BotRuntimeBridge private constructor(context: Context) {
     }
 
     private val aiCopilotRunningLock = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val aiCopilotLockStartedMs = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun triggerAiCopilotNow(customReason: String = "Manual or automatic AI Copilot check triggered.") {
+        val nowMs = System.currentTimeMillis()
+        val prevStart = aiCopilotLockStartedMs.get()
+        if (aiCopilotRunningLock.get() && prevStart > 0L && (nowMs - prevStart) > 12 * 60_000L) {
+            aiCopilotRunningLock.set(false)
+        }
         if (!aiCopilotRunningLock.compareAndSet(false, true)) {
             return
         }
+        aiCopilotLockStartedMs.set(nowMs)
+        cancelPaperTrainingRequested.set(false)
+        try { java.io.File(appContext.filesDir, "bot_data/PAPER/cancel_training.flag").delete() } catch (_: Exception) {}
+
         updateAiCopilotUiState(
             "AI Copilot running — scanning Bybit markets & training Paper ML...",
             customReason
@@ -1318,9 +2206,11 @@ class BotRuntimeBridge private constructor(context: Context) {
             )
         } catch (_: Throwable) {}
 
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        bridgeScope.launch {
             try {
-                val summary = runAutonomousAiCopilot(AccountMode.PAPER, force = true)
+                val summary = kotlinx.coroutines.withTimeout(12 * 60_000L) {
+                    runAutonomousAiCopilot(AccountMode.PAPER, force = true)
+                }
                 if (!summary.isNullOrBlank()) {
                     try {
                         com.autonomous.aitrading.service.BotForegroundService.sendAlertNotification(
@@ -1331,8 +2221,26 @@ class BotRuntimeBridge private constructor(context: Context) {
                         )
                     } catch (_: Throwable) {}
                 }
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                updateAiCopilotUiState(
+                    "AI Copilot active — timed out after 12m (tap Run to retry)",
+                    "Network or Bybit API took too long; lock released safely."
+                )
+            } catch (t: Throwable) {
+                updateAiCopilotUiState(
+                    "AI Copilot error: ${t.message ?: "Retry pending"}",
+                    "Tap Run Agentic AI Now to retry."
+                )
             } finally {
                 aiCopilotRunningLock.set(false)
+                aiCopilotLockStartedMs.set(0L)
+                val curTxt = _aiCopilotStatusFlow.value
+                if (isInProgressCopilotStatus(curTxt)) {
+                    updateAiCopilotUiState(
+                        "AI Copilot active — ready (${_liveModelCoinsFlow.value.size} Live coins)",
+                        _aiCopilotReasonFlow.value
+                    )
+                }
             }
         }
     }
@@ -1364,8 +2272,9 @@ class BotRuntimeBridge private constructor(context: Context) {
         }
         try {
             val py = com.chaquo.python.Python.getInstance()
-            val mod = py.getModule("dynamic_bot_runner")
-            val liveDir = File(appContext.filesDir, "bot_data/LIVE_ACCOUNT").absolutePath
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "dynamic_bot_runner")
+            modelsDir.mkdirs()
+            val liveDir = File(appContext.filesDir, "bot_data/LIVE_ACCOUNT").apply { mkdirs() }.absolutePath
             val rawOut = mod.callAttr(
                 "compute_live_radar_json",
                 liveDir,
@@ -1413,7 +2322,7 @@ class BotRuntimeBridge private constructor(context: Context) {
     private fun runSelfLearningAndCodeUpgradeAudit() {
         try {
             val py = com.chaquo.python.Python.getInstance()
-            val mod = py.getModule("ai_regime_copilot")
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
             val paperDir = File(appContext.filesDir, "bot_data/PAPER").apply { mkdirs() }.absolutePath
             val liveDir = File(appContext.filesDir, "bot_data/LIVE_ACCOUNT").apply { mkdirs() }.absolutePath
             val resetEpoch = prefs.getLong("live_reports_reset_epoch_ms", 0L)
@@ -1475,18 +2384,36 @@ class BotRuntimeBridge private constructor(context: Context) {
         } catch (_: Throwable) {}
     }
 
-    fun getGeminiApiKey(): String = prefs.getString("gemini_ai_studio_api_key", "") ?: ""
+    fun getGeminiApiKey(): String {
+        val enc = try { encryptedPrefs.getString("gemini_ai_studio_api_key", null) } catch (_: Exception) { null }
+        if (!enc.isNullOrBlank()) {
+            if (prefs.contains("gemini_ai_studio_api_key")) {
+                prefs.edit().remove("gemini_ai_studio_api_key").apply()
+            }
+            return enc
+        }
+        val legacy = prefs.getString("gemini_ai_studio_api_key", "") ?: ""
+        if (legacy.isNotBlank()) {
+            try {
+                encryptedPrefs.edit().putString("gemini_ai_studio_api_key", legacy).apply()
+                prefs.edit().remove("gemini_ai_studio_api_key").apply()
+            } catch (_: Exception) {}
+        }
+        return legacy
+    }
 
     fun saveGeminiApiKey(key: String) {
+        val clean = key.trim()
+        encryptedPrefs.edit().putString("gemini_ai_studio_api_key", clean).apply()
         prefs.edit()
-            .putString("gemini_ai_studio_api_key", key.trim())
+            .remove("gemini_ai_studio_api_key")
             .putBoolean("gemini_missing_notice_shown", false)
             .apply()
         syncShadowConfigToDisk()
     }
 
     fun getGeminiDiscoveryStatus(): String =
-        prefs.getString("gemini_discovery_last_status", "Using 31 built-in strategies (Add free Gemini key to invent & test new web strategies)") ?: ""
+        prefs.getString("gemini_discovery_last_status", "Using 35 built-in strategies (Add free Gemini key to invent & test new web strategies)") ?: ""
 
     fun triggerGeminiStrategyDiscoveryNow(onComplete: (String) -> Unit = {}) {
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -1515,7 +2442,7 @@ class BotRuntimeBridge private constructor(context: Context) {
         }
 
         if (apiKey.isBlank()) {
-            val notice = "Gemini API key is missing — AI Copilot will use the 31 built-in strategies."
+            val notice = "Gemini API key is missing — AI Copilot will use the 35 built-in strategies."
             prefs.edit()
                 .putString("gemini_discovery_last_status", notice)
                 .putString("gemini_discovery_last_ist_date", todayIst)
@@ -1530,7 +2457,7 @@ class BotRuntimeBridge private constructor(context: Context) {
 
         return try {
             val py = com.chaquo.python.Python.getInstance()
-            val mod = py.getModule("ai_regime_copilot")
+            val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
             val paperDir = File(appContext.filesDir, "bot_data/PAPER").apply { mkdirs() }.absolutePath
             val liveDir = File(appContext.filesDir, "bot_data/LIVE_ACCOUNT").apply { mkdirs() }.absolutePath
             val rawOut = mod.callAttr(
@@ -1541,7 +2468,7 @@ class BotRuntimeBridge private constructor(context: Context) {
             ).toString()
             val obj = JSONObject(rawOut)
             val ok = obj.optBoolean("ok", false)
-            var msg = obj.optString("message", "AI Copilot using 31 built-in strategies.")
+            var msg = obj.optString("message", "AI Copilot using 35 built-in strategies.")
             prefs.edit()
                 .putString("gemini_discovery_last_status", msg)
                 .apply {
@@ -1573,7 +2500,10 @@ class BotRuntimeBridge private constructor(context: Context) {
                     val pyListStrats = py.builtins.callAttr("list")
                     pyListStrats.callAttr("append", "xgb_mtf_v2")
 
-                    val paperMod = py.getModule("paper_bot")
+                    val sysMod = py.getModule("sys")
+                    val pyPath = sysMod["path"]
+                    pyPath?.callAttr("insert", 0, paperDir)
+                    val paperMod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "paper_bot")
                     val trainer = paperMod.callAttr("PaperStrategyTrainerAndTester", paperDir, modelsDir.absolutePath)
                     trainer.callAttr(
                         "train_and_evaluate_paper_coins",
@@ -1592,6 +2522,10 @@ class BotRuntimeBridge private constructor(context: Context) {
                         val countAdopted = aObj?.length() ?: 0
                         msg = "12 AM IST Gemini Discovery: Tested on ${coinsList.size} coins -> $countAdopted profitable strategies fixed & saved!"
                         prefs.edit().putString("gemini_discovery_last_status", msg).apply()
+                        val refreshedAfterGemini = loadPaperStrategies(emptyList()).map { st ->
+                            if (isAiAutomationEnabled()) st.copy(enabledInPaper = true, usedInMlTraining = true) else st
+                        }
+                        if (refreshedAfterGemini.isNotEmpty()) savePaperStrategies(refreshedAfterGemini)
                         try {
                             com.autonomous.aitrading.service.BotForegroundService.sendAlertNotification(
                                 context = appContext,
@@ -1605,7 +2539,7 @@ class BotRuntimeBridge private constructor(context: Context) {
             }
             msg
         } catch (_: Throwable) {
-            val fallbackMsg = "Gemini API unavailable — AI Copilot will use the 31 built-in strategies."
+            val fallbackMsg = "Gemini API unavailable — AI Copilot will use the 35 built-in strategies."
             prefs.edit()
                 .putString("gemini_discovery_last_status", fallbackMsg)
                 .apply()
@@ -1642,10 +2576,10 @@ class BotRuntimeBridge private constructor(context: Context) {
                     runSelfLearningAndCodeUpgradeAudit()
                     try {
                         val py = com.chaquo.python.Python.getInstance()
-                        val mod = py.getModule("ai_regime_copilot")
+                        val mod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
                         mod.callAttr(
                             "cleanup_storage_and_artifacts",
-                            paperDir.absolutePath,
+                            paperDir,
                             liveDir.absolutePath,
                             modelsDir.absolutePath
                         )
@@ -1659,11 +2593,20 @@ class BotRuntimeBridge private constructor(context: Context) {
     private val _aiAutomationEnabledFlow = kotlinx.coroutines.flow.MutableStateFlow(prefs.getBoolean("ai_copilot_auto_mode", true))
     val aiAutomationEnabledFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _aiAutomationEnabledFlow
 
+    private val _paperStrategiesFlow = kotlinx.coroutines.flow.MutableStateFlow<List<com.autonomous.aitrading.model.StrategyItemUi>>(emptyList())
+    val paperStrategiesFlow: kotlinx.coroutines.flow.StateFlow<List<com.autonomous.aitrading.model.StrategyItemUi>> = _paperStrategiesFlow
+
     fun isAiAutomationEnabled(): Boolean = _aiAutomationEnabledFlow.value
 
     fun setAiAutomationEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("ai_copilot_auto_mode", enabled).apply(); _aiAutomationEnabledFlow.value = enabled
         if (enabled) {
+            val allActive = loadPaperStrategies(emptyList()).map { st ->
+                st.copy(enabledInPaper = true, usedInMlTraining = true)
+            }
+            if (allActive.isNotEmpty()) {
+                savePaperStrategies(allActive)
+            }
             triggerAiCopilotNow("AI Copilot enabled — auto-selecting coins & strategies, training Paper ML & syncing Live.")
         } else {
             updateAiCopilotUiState(
@@ -1813,7 +2756,7 @@ class BotRuntimeBridge private constructor(context: Context) {
                 com.chaquo.python.Python.start(com.chaquo.python.android.AndroidPlatform(appContext))
             }
             val py = com.chaquo.python.Python.getInstance()
-            val copilotMod = py.getModule("ai_regime_copilot")
+            val copilotMod = PythonBotExecutor.getSyncedOrBundledModule(appContext, "ai_regime_copilot")
 
             // 1. Audit existing Live coins & auto-remove underperforming coins
             val currentLiveCoins = _liveModelCoinsFlow.value
@@ -1924,7 +2867,7 @@ class BotRuntimeBridge private constructor(context: Context) {
                 }
 
                 val curCoins = JSONArray(loadPaperCoins(emptyList())).toString()
-                val cryptoOn = prefs.getBoolean("LIVE_crypto_enabled", true) || prefs.getBoolean("PAPER_crypto_enabled", true); val forexOn = prefs.getBoolean("LIVE_forex_enabled", true) || prefs.getBoolean("PAPER_forex_enabled", true); val planJson = JSONObject(copilotMod.callAttr("plan_daily_ai_portfolio", curCoins, 7, cryptoOn, forexOn).toString())
+                val cryptoOn = prefs.getBoolean("PAPER_crypto_enabled", true); val forexOn = prefs.getBoolean("PAPER_forex_enabled", false); val planJson = JSONObject(copilotMod.callAttr("plan_daily_ai_portfolio", curCoins, 7, cryptoOn, forexOn).toString())
                 if (planJson.optBoolean("ok", false)) {
                     val coinsArr = planJson.optJSONArray("coins") ?: JSONArray()
                     val pickedCoins = (0 until coinsArr.length()).mapNotNull { coinsArr.optString(it).takeIf { s -> s.isNotBlank() } }
@@ -1933,14 +2876,15 @@ class BotRuntimeBridge private constructor(context: Context) {
                     }
                     val stratsArr = planJson.optJSONArray("strategies") ?: JSONArray()
                     val pickedStratIds = (0 until stratsArr.length()).mapNotNull { stratsArr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
-                    if (pickedStratIds.isNotEmpty()) {
-                        val updatedStrats = loadPaperStrategies(emptyList()).map { st ->
-                            val active = pickedStratIds.contains(st.id)
-                            st.copy(enabledInPaper = active, usedInMlTraining = active)
-                        }
-                        if (updatedStrats.isNotEmpty()) {
-                            savePaperStrategies(updatedStrats)
-                        }
+                    val currentCatalog = loadPaperStrategies(emptyList())
+                    if (currentCatalog.isNotEmpty()) {
+                        val rankMap = pickedStratIds.withIndex().associate { (idx, sid) -> sid to idx }
+                        val updatedStrats = currentCatalog
+                            .sortedBy { rankMap[it.id] ?: (rankMap.size + 100) }
+                            .map { st ->
+                                st.copy(enabledInPaper = true, usedInMlTraining = true)
+                            }
+                        savePaperStrategies(updatedStrats)
                     }
 
                     val reasonText = planJson.optString("reason", "AI selected coins & strategies.")
@@ -1972,7 +2916,10 @@ class BotRuntimeBridge private constructor(context: Context) {
                     val comps = trainPaperModelAndCompare(
                         pickedCoins.ifEmpty { listOf("BTC/USDT", "ETH/USDT", "SOL/USDT") },
                         stratObjs,
-                        loadPersistedComparisons()
+                        loadPersistedComparisons(),
+                        onProgress = { step ->
+                            updateAiCopilotUiState("AI Copilot: $step", reasonText)
+                        }
                     )
 
                     // Trigger the results popup automatically with trained Paper comparisons
@@ -1991,18 +2938,22 @@ class BotRuntimeBridge private constructor(context: Context) {
                     }
                     val rankJson = JSONObject(copilotMod.callAttr("rank_coins_for_live_promotion", compArr.toString(), 5).toString())
                     val promoArr = rankJson.optJSONArray("promote_coins") ?: JSONArray()
-                    val toPromote = (0 until promoArr.length()).mapNotNull { promoArr.optString(it).takeIf { s -> s.isNotBlank() } }
-                    val mergedLive = mergePromotedCoinsIntoLiveNonDestructive(toPromote)
+                    val recommended = (0 until promoArr.length()).mapNotNull { promoArr.optString(it).takeIf { s -> s.isNotBlank() } }
 
-                    val outcomeNote = if (mergedLive.isNotEmpty()) {
-                        "[$triggerLabel] $reasonText Merged best coins into Live (preserving existing): ${mergedLive.joinToString(", ")}."
+                    val outcomeNote = if (recommended.isNotEmpty()) {
+                        "[$triggerLabel] $reasonText Paper vs Live ready \u2022 recommended for your approval: ${recommended.joinToString(", ")}."
                     } else {
-                        "[$triggerLabel] $reasonText Trained Paper ML model."
+                        "[$triggerLabel] $reasonText Trained Paper ML model \u2022 review Paper vs Live comparison."
                     }
                     notes.add(outcomeNote)
                     updateAiCopilotUiState(
                         "AI synced Live ML (${_liveModelCoinsFlow.value.size} active coins)",
                         "$outcomeNote Coin reasons: $perCoinDetail"
+                    )
+                } else {
+                    updateAiCopilotUiState(
+                        "AI Copilot active — ready (${_liveModelCoinsFlow.value.size} active coins)",
+                        planJson.optString("reason", "Portfolio scan completed; no retraining needed.")
                     )
                 }
             }
@@ -2041,7 +2992,7 @@ class BotRuntimeBridge private constructor(context: Context) {
     private fun writeJsonAtomically(targetFile: java.io.File, rawJson: String) {
         val parsed = org.json.JSONObject(rawJson)
         targetFile.parentFile?.mkdirs()
-        val tmpFile = java.io.File(targetFile.parentFile, "${targetFile.name}.tmp")
+        val tmpFile = java.io.File(targetFile.parentFile, "${targetFile.name}.tmp.${Thread.currentThread().id}_${java.util.UUID.randomUUID().toString().take(8)}")
         tmpFile.writeText(parsed.toString(), Charsets.UTF_8)
         if (targetFile.exists()) targetFile.delete()
         tmpFile.renameTo(targetFile)
@@ -2062,6 +3013,8 @@ class BotRuntimeBridge private constructor(context: Context) {
         }
     }
 
+
+
     fun savePaperStrategies(strategies: List<com.autonomous.aitrading.model.StrategyItemUi>) {
         val arr = JSONArray()
         strategies.forEach { s ->
@@ -2075,12 +3028,171 @@ class BotRuntimeBridge private constructor(context: Context) {
                     .put("enabledInPaper", s.enabledInPaper)
                     .put("activeInLiveTrading", s.activeInLiveTrading)
                     .put("usedInMlTraining", s.usedInMlTraining)
+                    .put("isGeminiAdded", s.isGeminiAdded)
             )
         }
         prefs.edit().putString("PAPER_persisted_strategies", arr.toString()).apply()
+        _paperStrategiesFlow.value = strategies
     }
 
+
+    private fun loadGeminiDiscoveredStrategyItems(): List<com.autonomous.aitrading.model.StrategyItemUi> {
+        val out = mutableListOf<com.autonomous.aitrading.model.StrategyItemUi>()
+        val seen = mutableSetOf<String>()
+        listOf("ai_adopted_strategies.json", "ai_discovered_strategies.json").forEach { fname ->
+            try {
+                val f = File(appContext.filesDir, "bot_data/PAPER/$fname")
+                if (f.exists()) {
+                    val root = JSONObject(f.readText(Charsets.UTF_8))
+                    val strats = root.optJSONObject("strategies") ?: JSONObject()
+                    val keys = strats.keys()
+                    while (keys.hasNext()) {
+                        val sid = keys.next()
+                        if (seen.add(sid)) {
+                            val obj = strats.optJSONObject(sid) ?: JSONObject()
+                            val rawName = obj.optString("name", sid).removePrefix("[Gemini AI] ").trim()
+                            val tfArr = obj.optJSONArray("timeframes")
+                            val tfFromArr = if (tfArr != null && tfArr.length() > 0) {
+                                (0 until tfArr.length()).mapNotNull { idx ->
+                                    tfArr.optString(idx).takeIf { it.isNotBlank() }?.uppercase()
+                                }.joinToString(" + ")
+                            } else ""
+                            val tf = tfFromArr.ifBlank { obj.optString("timeframe", "1H").uppercase() }
+                            val desc = obj.optString("description", "Gemini web-researched regime strategy auto-wired for Paper testing.")
+                            out.add(
+                                com.autonomous.aitrading.model.StrategyItemUi(
+                                    id = sid,
+                                    name = rawName.ifBlank { sid },
+                                    timeframe = tf,
+                                    description = desc,
+                                    enabledInPaper = true,
+                                    activeInLiveTrading = true,
+                                    usedInMlTraining = true,
+                                    winRatePct = 0.0,
+                                    isGeminiAdded = true
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return out
+    }
+
+    private fun parseStrategiesFromSyncedPaperBot(): List<Triple<String, String, String>> {
+        return try {
+            val f = File(appContext.filesDir, "bot_data/PAPER/paper_bot.py")
+            if (!f.exists()) return emptyList()
+            val text = f.readText(Charsets.UTF_8)
+            val blockMatch = Regex("STRATEGY_CATALOG_META\\s*=\\s*\\{(.*?)\\n\\}", RegexOption.DOT_MATCHES_ALL).find(text)
+                ?: return emptyList()
+            val entryRegex = Regex("\"([a-z0-9_]+)\"\\s*:\\s*\\{\\s*\"name\"\\s*:\\s*\"([^\"]+)\"\\s*,\\s*\"timeframes\"\\s*:\\s*\\[([^\\]]+)\\]")
+            entryRegex.findAll(blockMatch.groupValues[1]).map { m ->
+                val sid = m.groupValues[1]
+                val sname = m.groupValues[2]
+                val tfList = Regex("\"([^\"]+)\"").findAll(m.groupValues[3])
+                    .map { it.groupValues[1].uppercase() }
+                    .toList()
+                val tfLabel = if (tfList.isNotEmpty()) tfList.joinToString(" + ") else "1H"
+                Triple(sid, sname, tfLabel)
+            }.toList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun fallbackCodeStrategyCatalog(): List<Triple<String, String, String>> =
+        listOf(
+            Triple("xgb_mtf_v2", "XGBoost 1H/4H Momentum Classifier", "1H"),
+            Triple("trendline_retest_pro", "Swing-Pivot Trendline Retest & Rejection", "1H"),
+            Triple("xrp_donchian_breakout", "Donchian Breakout + Supertrend", "1H"),
+            Triple("donchian_turtle_v2", "Donchian Channel Trend Breakout", "4H"),
+            Triple("btc_vol_surge_adx", "Volume Surge & ADX Momentum", "1H"),
+            Triple("supertrend_adx_filter", "Supertrend + ADX Regime Filter", "1H"),
+            Triple("bnb_ob_imbalance", "Orderbook Imbalance & Spread Gate", "1H"),
+            Triple("link_bb_expansion", "Bollinger Band Width Expansion", "1H"),
+            Triple("bb_keltner_squeeze", "TTM Volatility Squeeze Release", "1H"),
+            Triple("eth_rsi_stoch_reversal", "Stoch-RSI Mean Reversion", "1H"),
+            Triple("stoch_rsi_trend_dip", "Stochastic RSI Oversold Trend Dip", "30M"),
+            Triple("sol_ema_ribbon_atr", "Triple EMA Ribbon & ATR Trail", "1H"),
+            Triple("ema_ribbon_pullback", "EMA 21/55 Dynamic Trend Pullback", "1H"),
+            Triple("ada_macd_hist_accel", "MACD Histogram Acceleration", "1H"),
+            Triple("macd_hist_zero_cross", "MACD Histogram Impulse + Zero Cross", "1H"),
+            Triple("doge_supertrend_scalp", "Supertrend Volatility Scalp", "15M"),
+            Triple("avax_fib_ml_confluence", "Fibonacci ML Confluence", "1H"),
+            Triple("near_vwap_profile", "Session VWAP Deviation Bounce", "1H"),
+            Triple("vwap_reclaim_pro", "Anchored VWAP Session Reclaim", "15M"),
+            Triple("cvd_orderflow_div", "CVD Orderflow & Delta Absorption", "15M"),
+            Triple("funding_arb_mom", "Funding Rate Squeeze & OI Surge", "1H"),
+            Triple("ict_fvg_retest", "Smart Money FVG + Orderblock Retest", "1H"),
+            Triple("liq_sweep_reversal", "Swing High/Low Liquidity Sweep", "30M"),
+            Triple("volume_profile_poc", "Volume Profile POC & VAH/VAL Bounce", "1H"),
+            Triple("ichimoku_cloud_mtf", "Ichimoku Kumo Twist + TK Cross", "1H"),
+            Triple("london_ny_orb", "London / NY Session Opening Range Breakout", "15M"),
+            Triple("parabolic_sar_trail", "Parabolic SAR + Chaikin Money Flow", "1H"),
+            Triple("anchored_vwap_reclaim_v3", "Anchored VWAP Session Reclaim Pro", "1H"),
+            Triple("ict_liquidity_sweep_ob", "ICT Liquidity Sweep & Orderblock Retest", "1H"),
+            Triple("connors_rsi2_trend_pullback", "RSI-2 Trend Pullback & EMA200 Filter", "1H"),
+            Triple("keltner_ttm_squeeze_pro", "TTM Bollinger-Keltner Volatility Squeeze", "1H"),
+            Triple("cvd_orderflow_absorption", "CVD Orderflow & Volume Surge Absorption", "15M"),
+            Triple("g2_range_box_rejection", "Range Box Boundary Rejection (5m/15m Chop)", "5M"),
+            Triple("g2_keltner_snapback", "Keltner Channel Mean Reversion (5m/15m Chop)", "5M"),
+            Triple("g2_bb_rsi_exhaustion", "BB Extreme + RSI Exhaustion Fade (5m/15m Chop)", "5M")
+        )
+
     fun loadPaperStrategies(defaultStrategies: List<com.autonomous.aitrading.model.StrategyItemUi>): List<com.autonomous.aitrading.model.StrategyItemUi> {
+        val codeSpecs = parseStrategiesFromSyncedPaperBot().ifEmpty { fallbackCodeStrategyCatalog() }
+        val codeIds = codeSpecs.map { it.first }.toSet()
+        val gemItems = loadGeminiDiscoveredStrategyItems()
+        val gemById = gemItems.associateBy { it.id }
+        val persistedById = loadBasePaperStrategies(defaultStrategies).associateBy { it.id }
+        val defaultById = defaultStrategies.associateBy { it.id }
+
+        val aiAuto = isAiAutomationEnabled()
+        val codeItems = codeSpecs.map { (sid, codeName, codeTf) ->
+            val saved = persistedById[sid]
+            val def = defaultById[sid]
+            val isGem = gemById.containsKey(sid) || (saved?.isGeminiAdded == true)
+            com.autonomous.aitrading.model.StrategyItemUi(
+                id = sid,
+                name = saved?.name?.removePrefix("[Gemini AI] ")?.trim()?.ifBlank { codeName } ?: codeName,
+                timeframe = codeTf.ifBlank { saved?.timeframe ?: "1H" },
+                description = saved?.description?.ifBlank { def?.description ?: "Strategy defined in synced bot engine." }
+                    ?: (def?.description ?: "Strategy defined in synced bot engine."),
+                enabledInPaper = if (aiAuto) true else (saved?.enabledInPaper ?: true),
+                activeInLiveTrading = saved?.activeInLiveTrading ?: (def?.activeInLiveTrading ?: false),
+                usedInMlTraining = if (aiAuto) true else (saved?.usedInMlTraining ?: true),
+                winRatePct = saved?.winRatePct ?: (def?.winRatePct ?: 60.0),
+                underperformingReason = saved?.underperformingReason,
+                isGeminiAdded = isGem
+            )
+        }
+
+        val extraGeminiItems = gemItems.filter { it.id !in codeIds }.map { g ->
+            val saved = persistedById[g.id]
+            g.copy(
+                enabledInPaper = if (aiAuto) true else (saved?.enabledInPaper ?: g.enabledInPaper),
+                activeInLiveTrading = saved?.activeInLiveTrading ?: g.activeInLiveTrading,
+                usedInMlTraining = if (aiAuto) true else (saved?.usedInMlTraining ?: g.usedInMlTraining),
+                winRatePct = saved?.winRatePct ?: g.winRatePct,
+                underperformingReason = saved?.underperformingReason,
+                isGeminiAdded = true
+            )
+        }
+
+        val knownIds = codeIds + gemById.keys
+        val extraManualItems = persistedById.values.filter { it.id !in knownIds }.map { saved ->
+            saved.copy(
+                enabledInPaper = if (aiAuto) true else saved.enabledInPaper,
+                usedInMlTraining = if (aiAuto) true else saved.usedInMlTraining
+            )
+        }
+
+        return codeItems + extraGeminiItems + extraManualItems
+    }
+
+    private fun loadBasePaperStrategies(defaultStrategies: List<com.autonomous.aitrading.model.StrategyItemUi>): List<com.autonomous.aitrading.model.StrategyItemUi> {
         val raw = prefs.getString("PAPER_persisted_strategies", null) ?: return defaultStrategies
         return try {
             val arr = JSONArray(raw)
@@ -2095,7 +3207,8 @@ class BotRuntimeBridge private constructor(context: Context) {
                     winRatePct = o.optDouble("winRatePct", 60.0),
                     enabledInPaper = o.optBoolean("enabledInPaper", true),
                     activeInLiveTrading = o.optBoolean("activeInLiveTrading", false),
-                    usedInMlTraining = o.optBoolean("usedInMlTraining", true)
+                    usedInMlTraining = o.optBoolean("usedInMlTraining", true),
+                    isGeminiAdded = o.optBoolean("isGeminiAdded", false)
                 )
             }
         } catch (_: Exception) {
@@ -2163,8 +3276,9 @@ class BotRuntimeBridge private constructor(context: Context) {
                     readTimeout = 8000
                     setRequestProperty("Accept", "application/vnd.github.v3+json")
                     setRequestProperty("User-Agent", "AutonomousAITrading")
-                    if (token.isNotBlank()) {
-                        setRequestProperty("Authorization", "Bearer $token")
+                    if (token.isNotBlank() && !token.contains("??")) {
+                        val authScheme = if (token.startsWith("github_pat_")) "Bearer" else "token"
+                        setRequestProperty("Authorization", "$authScheme $token")
                     }
                 }
                 if (conn.responseCode in 200..299) {
@@ -2187,7 +3301,56 @@ class BotRuntimeBridge private constructor(context: Context) {
         outdatedModes
     }
 
+    private fun closeSimulatedPositionsInternal(targetSymbol: String?): Boolean {
+        val ledger = loadSimulatedLiveLedger()
+        val openArr = ledger.optJSONArray("open_positions") ?: return false
+        if (openArr.length() == 0) return false
+        val closedArr = ledger.optJSONArray("closed_trades") ?: JSONArray()
+        val remaining = JSONArray()
+        val normTarget = targetSymbol?.replace("/", "")?.uppercase()?.trim().orEmpty()
+        val nowMs = System.currentTimeMillis()
+        var closedAny = false
+
+        for (i in 0 until openArr.length()) {
+            val p = openArr.optJSONObject(i) ?: continue
+            val dispSym = p.optString("symbol", "")
+            val normSym = dispSym.replace("/", "").uppercase().trim()
+            if (normTarget.isEmpty() || normSym == normTarget) {
+                val side = p.optString("side", "LONG").uppercase()
+                val entry = p.optDouble("entry_price", 0.0)
+                val mark = p.optDouble("mark_price", entry).let { if (it > 0.0) it else entry }
+                val qty = p.optDouble("qty", 0.0)
+                val pnl = if (side == "SHORT") (entry - mark) * qty else (mark - entry) * qty
+                closedArr.put(
+                    JSONObject()
+                        .put("symbol", dispSym)
+                        .put("side", side)
+                        .put("entry_price", entry)
+                        .put("exit_price", mark)
+                        .put("net_pnl", Math.round(pnl * 10000.0) / 10000.0)
+                        .put("close_reason", "SIMULATED_MANUAL_CLOSE")
+                        .put("closed_at_ms", nowMs)
+                        .put("is_simulated", true)
+                )
+                closedAny = true
+            } else {
+                remaining.put(p)
+            }
+        }
+        if (closedAny) {
+            ledger.put("open_positions", remaining)
+            ledger.put("closed_trades", closedArr)
+            saveSimulatedLiveLedger(ledger)
+        }
+        return closedAny
+    }
+
     suspend fun emergencyCloseAllLive(): JSONObject = withContext(Dispatchers.IO) {
+        val closedSim = closeSimulatedPositionsInternal(null)
+        val liveArmed = prefs.getBoolean("${AccountMode.LIVE.name}_live_orders_armed", false)
+        if (!liveArmed && closedSim) {
+            return@withContext JSONObject().put("ok", true).put("simulated", true)
+        }
         val cfg = JSONObject()
             .put("api_key", getApiKey(AccountMode.LIVE))
             .put("api_secret", getApiSecret(AccountMode.LIVE))
@@ -2196,6 +3359,11 @@ class BotRuntimeBridge private constructor(context: Context) {
     }
 
     suspend fun closeSingleLivePosition(symbol: String): JSONObject = withContext(Dispatchers.IO) {
+        val closedSim = closeSimulatedPositionsInternal(symbol)
+        val liveArmed = prefs.getBoolean("${AccountMode.LIVE.name}_live_orders_armed", false)
+        if (!liveArmed && closedSim) {
+            return@withContext JSONObject().put("ok", true).put("simulated", true).put("symbol", symbol)
+        }
         val cfg = JSONObject()
             .put("api_key", getApiKey(AccountMode.LIVE))
             .put("api_secret", getApiSecret(AccountMode.LIVE))
@@ -2241,7 +3409,7 @@ class BotRuntimeBridge private constructor(context: Context) {
                 put("is_first", idx == 0)
                 put("all_coins", JSONArray(paperCoins))
                 put("strategies", JSONArray(strategyIds))
-                put("timeframes", JSONArray(listOf("15m", "30m", "1h", "4h")))
+                put("timeframes", JSONArray(listOf("5m", "15m", "30m", "1h", "4h")))
                 put("leverage", leverage)
                 put("crypto_enabled", cryptoEn)
                 put("forex_enabled", forexEn)
@@ -2280,19 +3448,39 @@ class BotRuntimeBridge private constructor(context: Context) {
             val pCoin = paperPortObj.optJSONObject(sym) ?: paperPortObj.optJSONObject(sym.replace("/", ""))
             val lCoin = livePortObj?.optJSONObject(sym) ?: livePortObj?.optJSONObject(sym.replace("/", ""))
 
+            val g1PaperTrades = pCoin?.optInt("trades", 0) ?: 0
+            val g1PaperWr = cObj.optDouble("paper_win_rate_pct", 0.0)
+            val g1PaperPf = cObj.optDouble("paper_profit_factor", 0.0)
+            val g1PaperPnl = cObj.optDouble("paper_net_pnl", 0.0)
+            val g2Paper = if (pCoin?.optBoolean("is_chop_gear", false) == true) null else pCoin?.optJSONObject("gear2_model")
+            val g2PaperTrades = g2Paper?.optInt("trades", 0) ?: 0
+            val combinedPaperTrades = g1PaperTrades + g2PaperTrades
+            val combinedPaperPnl = g1PaperPnl + (g2Paper?.optDouble("net_pnl_usdt", 0.0) ?: 0.0)
+            val combinedPaperWr = if (combinedPaperTrades > 0 && g2PaperTrades > 0) {
+                ((g1PaperWr * g1PaperTrades) + (g2Paper!!.optDouble("win_rate_pct", 0.0) * g2PaperTrades)) / combinedPaperTrades
+            } else g1PaperWr
+            val combinedPaperPf = if (combinedPaperTrades > 0 && g2PaperTrades > 0) {
+                ((g1PaperPf * g1PaperTrades) + (g2Paper!!.optDouble("profit_factor", 0.0) * g2PaperTrades)) / combinedPaperTrades
+            } else g1PaperPf
+
+            val g1LiveTrades = lCoin?.optInt("trades", 0) ?: 0
+            val g2Live = if (lCoin?.optBoolean("is_chop_gear", false) == true) null else lCoin?.optJSONObject("gear2_model")
+            val combinedLiveTrades = g1LiveTrades + (g2Live?.optInt("trades", 0) ?: 0)
+            val combinedLivePnl = cObj.optDouble("live_net_pnl", 0.0) + (g2Live?.optDouble("net_pnl_usdt", 0.0) ?: 0.0)
+
             comparisons.add(
                 com.autonomous.aitrading.model.CoinModelComparisonUi(
                     symbol = sym,
-                    paperWinRatePct = cObj.optDouble("paper_win_rate_pct", 0.0),
+                    paperWinRatePct = combinedPaperWr,
                     liveWinRatePct = cObj.optDouble("live_win_rate_pct", 0.0),
-                    paperProfitFactor = cObj.optDouble("paper_profit_factor", 0.0),
+                    paperProfitFactor = combinedPaperPf,
                     liveProfitFactor = cObj.optDouble("live_profit_factor", 0.0),
                     paperModelTag = "UNIFIED_PAPER_${paperCoins.size}C_135D",
                     liveModelTag = if (lCoin != null) (getImportedModelTag(AccountMode.LIVE) ?: "LIVE_MODEL") else "NOT_IN_LIVE",
-                    paperTrades = pCoin?.optInt("trades", 0) ?: 0,
-                    paperNetPnlUsdt = cObj.optDouble("paper_net_pnl", 0.0),
-                    liveTrades = lCoin?.optInt("trades", 0) ?: 0,
-                    liveNetPnlUsdt = cObj.optDouble("live_net_pnl", 0.0)
+                    paperTrades = combinedPaperTrades,
+                    paperNetPnlUsdt = combinedPaperPnl,
+                    liveTrades = combinedLiveTrades,
+                    liveNetPnlUsdt = combinedLivePnl
                 )
             )
         }

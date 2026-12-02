@@ -1,41 +1,46 @@
-*.iml
-.gradle
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
+# Gradle & Build Outputs
+.gradle/
+build/
+*/build/
+app/build/
+.cxx/
+*/.cxx/
+
+# Generated APKs, App Bundles & Archives
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jar
+*.war
+*.ear
+
+# Local Machine Paths & Signing Secrets (Never push to GitHub)
 local.properties
-
-# Android build outputs
-**/build/
-.kotlin/
-.idea/
-
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-
-# Secrets and credentials
-.env
-.env.*
-!.env.example
-*credentials*.json
-*secrets*.json
 *.jks
 *.keystore
+google-services.json
 
-# Local databases and logs
-*.db
-*.sqlite
+# Android Studio / IntelliJ / VS Code Local Cache
+.idea/
+*.iml
+.navigation/
+captures/
+.externalNativeBuild/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Python / Chaquopy Cache
+__pycache__/
+*.py[cod]
+*.class
+.Python
+venv/
+.venv/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
 *.log
-
+_SafetyBackups/

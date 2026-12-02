@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -41,15 +42,19 @@ import java.util.TimeZone
 
 private enum class SettingsSection(val title: String, val subtitle: String) {
     MENU("Settings", "Account-Isolated Configuration & Integrations"),
+    SUBSCRIPTION("Subscription & UPI QR", "31-Day Pro Plan, Admin UPI QR Code & Auto-Activation"),
     API("API Settings", "Bybit V5 Endpoint & Encrypted Credentials"),
     ML_MODEL("ML Model Settings", "XGBoost Versioning, Comparison & Model Transfer"),
-    AI_COPILOT("Automation & AI Copilot", "Autonomous Mode, Free Gemini Discovery & Strategy Rules"),
+    AI_COPILOT("Automation & Agentic AI", "Autonomous Supervisor, Layer 1 Brain & Gemini Strategy Research"),
     LAYER1_COMPARE("Layer 1 vs Gemini AI", "Human Price-Action Brain vs Gemini Shadow Comparison & Diffs"),
     GITHUB("GitHub Settings", "Private Repository Code Import & Branch Sync"),
     GOOGLE_DRIVE("Google Drive Sync", "Dual Local + Google Drive Cloud Backup & Auto-Sync"),
     PORTFOLIO_CAPS("Portfolio & Position Caps", "Position Limits, Risk Sizing & Liquidity Filter"),
     MTF_GUARDS("Multi-Timeframe & Trend Guards", "4H Trend Alignment & BTC Macro Protection"),
-    BOT_LOGS("Bot Logs", "Live Bot Execution, Scan Activity & Filter Diagnostics")
+    BOT_LOGS("Bot Logs", "Live Bot Execution, Scan Activity & Filter Diagnostics"),
+    ERROR_LOGS("Error Logs", "Server Connection, Sync & Runtime Error Diagnostics"),
+    SUPPORT_CHAT("Support & Admin Chat", "Direct 1-on-1 Chat with Admin & Subscription Help"),
+    ABOUT("About & Architecture", "How the App Works, Dual-Gear Engine, AIs, Self-Learning & All Options")
 }
 
 @Composable
@@ -79,6 +84,104 @@ fun SettingsScreen(
 
     BackHandler(enabled = activeSection != SettingsSection.MENU) {
         activeSection = SettingsSection.MENU
+    }
+
+    val allCtx = LocalContext.current
+    val allBridge = remember { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(allCtx) }
+    val allScope = rememberCoroutineScope()
+    var isGithubUnlocked by remember {
+        mutableStateOf(com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(allCtx))
+    }
+    var hasRealCode by remember {
+        mutableStateOf(com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(allCtx))
+    }
+    var showActivationDialog by remember { mutableStateOf(false) }
+    var autoSyncCompletedPopup by remember { mutableStateOf<String?>(null) }
+    var allFiveStatus by remember(uiState.paperGithubConfig.lastSyncedStatus, uiState.liveGithubConfig.lastSyncedStatus, hasRealCode) {
+        mutableStateOf(
+            if (!hasRealCode) "Using dummy code - sync real codes connecting with GitHub with password"
+            else allBridge.getAllFiveModulesSyncStatus()
+        )
+    }
+    var isSyncingAllFive by remember { mutableStateOf(false) }
+
+    fun performRealGithubSyncNow() {
+        if (isSyncingAllFive) return
+        isSyncingAllFive = true
+        allFiveStatus = "Auto-syncing all 5 real AI & Bot codes (preserving your settings)..."
+        allScope.launch {
+            try {
+                val activeSecret = githubConfig.secretKey.ifBlank {
+                    if (isLive) uiState.paperGithubConfig.secretKey else uiState.liveGithubConfig.secretKey
+                }
+                val res = allBridge.syncAllFiveGithubModules(
+                    branch = githubConfig.branch.ifBlank { "main" },
+                    secretKey = activeSecret
+                )
+                if (res.optBoolean("ok", false)) {
+                    val stamp = java.text.SimpleDateFormat("dd MMM, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
+                    val paperStatus = "paper_bot.py \u2022 $stamp"
+                    val liveStatus = "live_bot.py \u2022 $stamp"
+                    onSyncGithubRepo(
+                        AccountMode.PAPER,
+                        uiState.paperGithubConfig.copy(
+                            repoUrl = com.autonomous.aitrading.bridge.BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                            branch = githubConfig.branch.ifBlank { "main" },
+                            lastSyncedStatus = "STATE_ONLY:$paperStatus"
+                        )
+                    )
+                    onSyncGithubRepo(
+                        AccountMode.LIVE,
+                        uiState.liveGithubConfig.copy(
+                            repoUrl = com.autonomous.aitrading.bridge.BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
+                            branch = githubConfig.branch.ifBlank { "main" },
+                            lastSyncedStatus = "STATE_ONLY:$liveStatus"
+                        )
+                    )
+                    hasRealCode = com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(allCtx)
+                    allFiveStatus = allBridge.getAllFiveModulesSyncStatus()
+                    autoSyncCompletedPopup = "GitHub connected! All 5 real AI & Bot codes (paper_bot.py, live_bot.py, ai_regime_copilot.py, dynamic_bot_runner.py, radar_engine.py) replaced the dummy code cleanly without overwriting any of your API keys, coins, or settings."
+                } else {
+                    allFiveStatus = "Error: ${res.optString("error", "Sync failed")}"
+                }
+            } catch (t: Throwable) {
+                allFiveStatus = "Sync error: ${t.message ?: "Unexpected error"}"
+            } finally {
+                isSyncingAllFive = false
+            }
+        }
+    }
+
+    if (showActivationDialog) {
+        GitHubActivationDialog(
+            onDismiss = { showActivationDialog = false },
+            onActivatedAndSyncNow = {
+                showActivationDialog = false
+                isGithubUnlocked = true
+                performRealGithubSyncNow()
+            }
+        )
+    }
+
+    if (autoSyncCompletedPopup != null) {
+        AlertDialog(
+            onDismissRequest = { autoSyncCompletedPopup = null },
+            containerColor = CardSurface,
+            title = {
+                Text("Real AI & Bot Codes Synced", color = EmeraldAccent, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(autoSyncCompletedPopup!!, color = TextPrimary, fontSize = 13.sp)
+            },
+            confirmButton = {
+                Button(
+                    onClick = { autoSyncCompletedPopup = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas)
+                ) {
+                    Text("Done")
+                }
+            }
+        )
     }
 
     LazyColumn(
@@ -134,25 +237,52 @@ fun SettingsScreen(
                         )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    StatusBadge(
-                        text = if (isLive) "LIVE SCOPE" else "PAPER SCOPE",
-                        color = if (isLive) AlertRed else EmeraldAccent
-                    )
+                    if (true) {
+                        StatusBadge(
+                            text = if (isLive) "LIVE SCOPE" else "PAPER SCOPE",
+                            color = if (isLive) AlertRed else EmeraldAccent
+                        )
+                    }
                 }
 
-                EdgeToEdgePillRow(
-                    options = listOf(AccountMode.PAPER.label, AccountMode.LIVE.label),
-                    selectedIndex = if (isLive) 1 else 0,
-                    onSelect = { idx ->
-                        onSelectAccount(if (idx == 0) AccountMode.PAPER else AccountMode.LIVE)
-                    },
-                    activeColor = if (isLive) AlertRed else EmeraldAccent
-                )
+                if (true) {
+                    EdgeToEdgePillRow(
+                        options = listOf(AccountMode.PAPER.label, AccountMode.LIVE.label),
+                        selectedIndex = if (isLive) 1 else 0,
+                        onSelect = { idx ->
+                            onSelectAccount(if (idx == 0) AccountMode.PAPER else AccountMode.LIVE)
+                        },
+                        activeColor = if (isLive) AlertRed else EmeraldAccent
+                    )
+                }
             }
         }
 
         when (activeSection) {
             SettingsSection.MENU -> {
+
+                item {
+                    val subCtx = androidx.compose.ui.platform.LocalContext.current
+                    var subSnap by remember {
+                        mutableStateOf(com.autonomous.aitrading.security.DeviceAccessManager.getUserSubscriptionState(subCtx))
+                    }
+                    LaunchedEffect(activeSection) {
+                        subSnap = com.autonomous.aitrading.security.DeviceAccessManager.refreshSubscriptionAndPaymentState(subCtx)
+                    }
+                    val subSummary = if (subSnap.status == "ACTIVE" && subSnap.daysRemaining > 0) {
+                        "ACTIVE • ${subSnap.daysRemaining} days left • UPI: ${subSnap.upiId.ifBlank { "Synced" }}"
+                    } else {
+                        "INR ${subSnap.currentPriceInr}/31d • Scan Admin UPI QR or Pay Now"
+                    }
+                    SettingsOptionCard(
+                        icon = Icons.Default.QrCode2,
+                        title = "Subscription & Admin UPI QR",
+                        summary = subSummary,
+                        accentColor = if (subSnap.status == "ACTIVE") EmeraldAccent else WarningAmber,
+                        onClick = { activeSection = SettingsSection.SUBSCRIPTION }
+                    )
+                }
+
                 item {
                     SettingsOptionCard(
                         icon = Icons.Default.Key,
@@ -181,7 +311,7 @@ fun SettingsScreen(
                     val hasGeminiKey = aiBridge.getGeminiApiKey().isNotBlank()
                     SettingsOptionCard(
                         icon = Icons.Default.AutoAwesome,
-                        title = "Automation & AI Copilot",
+                        title = "Automation & Agentic AI",
                         summary = "${if (isAiMode) "AI Copilot ON" else "Manual Mode"} • ${if (hasGeminiKey) "Gemini Web Discovery Active" else "31 Built-in Strategies"}",
                         accentColor = if (isAiMode) EmeraldAccent else WarningAmber,
                         onClick = { activeSection = SettingsSection.AI_COPILOT }
@@ -253,206 +383,45 @@ fun SettingsScreen(
                         onClick = { activeSection = SettingsSection.BOT_LOGS }
                     )
                 }
-            }
-
-            SettingsSection.LAYER1_COMPARE -> {
                 item {
-                    val cmpCtx = androidx.compose.ui.platform.LocalContext.current
-                    val cmpBridge = remember { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(cmpCtx) }
-                    var geminiShadowOn by remember { mutableStateOf(cmpBridge.isGeminiShadowCompareEnabled()) }
-                    var refreshTick by remember { mutableStateOf(0) }
-                    var totalTested by remember { mutableStateOf(0) }
-                    var agreements by remember { mutableStateOf(0) }
-                    var disagreements by remember { mutableStateOf(0) }
-                    var agreeRate by remember { mutableStateOf(100.0) }
-                    var lastSummary by remember { mutableStateOf("No trades compared yet. Waiting for next trade candidate.") }
-                    var diffRows by remember { mutableStateOf<List<String>>(emptyList()) }
-
-                    LaunchedEffect(geminiShadowOn, refreshTick) {
-                        cmpBridge.syncShadowConfigToDisk()
-                        try {
-                            val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                val memFile = java.io.File(cmpCtx.filesDir, "bot_data/LIVE_ACCOUNT/ai_copilot_memory.json")
-                                if (!memFile.exists()) return@withContext null
-                                val sc = org.json.JSONObject(memFile.readText(Charsets.UTF_8)).optJSONObject("shadow_compare")
-                                    ?: return@withContext null
-                                val list = mutableListOf<String>()
-                                val arr = sc.optJSONArray("recent_diffs")
-                                if (arr != null) {
-                                    for (i in 0 until arr.length()) {
-                                        val d = arr.optJSONObject(i) ?: continue
-                                        val sym = d.optString("symbol", "")
-                                        val side = d.optString("side", "")
-                                        val l1 = d.optString("layer1", "")
-                                        val l1s = d.optInt("layer1_score", 0)
-                                        val gm = d.optString("gemini", "")
-                                        val gmc = d.optInt("gemini_conf", 0)
-                                        val why = d.optString("why_different", "")
-                                        val tip = d.optString("improvement_tip", "")
-                                        list.add("$sym $side | Layer 1: $l1 ($l1s) vs Gemini: $gm ($gmc%)\nWhy: $why\nImprove Layer 1: $tip")
-                                    }
-                                }
-                                Pair(sc, list)
-                            }
-                            if (loaded != null) {
-                                val sc = loaded.first
-                                totalTested = sc.optInt("total", 0)
-                                agreements = sc.optInt("agreements", 0)
-                                disagreements = sc.optInt("disagreements", 0)
-                                agreeRate = sc.optDouble("agreement_rate_pct", 100.0)
-                                lastSummary = sc.optString("last_summary", lastSummary).ifBlank { lastSummary }
-                                diffRows = loaded.second
-                            }
-                        } catch (_: Throwable) {}
+                    val userErrCount = remember(activeSection) {
+                        com.autonomous.aitrading.security.UserErrorLogger.getLogs(allCtx).size
                     }
-
-                    TradingCard(borderColor = EmeraldAccent.copy(alpha = 0.45f)) {
-                        Text(
-                            text = "LAYER 1 LOCAL HUMAN BRAIN (ALWAYS ACTIVE • $0)",
-                            color = EmeraldAccent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Strict v2 Gatekeeper: Rejects chop (ADX < 17.5), >=46% liquidity-trap wicks, <0.90 ATR S/R walls, opposing candles, and volume climax exhaustion. Runs 100% offline with zero API dependency.",
-                            color = TextSecondary,
-                            fontSize = 11.sp
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    TradingCard(borderColor = if (geminiShadowOn) EmeraldAccent.copy(alpha = 0.45f) else WarningAmber.copy(alpha = 0.45f)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                Text(
-                                    text = "GEMINI SHADOW-COMPARE TEST",
-                                    color = TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "Shadow-tests Gemini on the exact same 12-candle setup. Never blocks orders if API stops working.",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp
-                                )
-                            }
-                            Switch(
-                                checked = geminiShadowOn,
-                                onCheckedChange = { checked ->
-                                    geminiShadowOn = checked
-                                    cmpBridge.setGeminiShadowCompareEnabled(checked)
-                                }
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    TradingCard(borderColor = EmeraldAccent.copy(alpha = 0.35f)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "AGENTIC AI COMPARISON SCOREBOARD",
-                                color = TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "${String.format(java.util.Locale.US, "%.1f", agreeRate)}% MATCH",
-                                color = if (agreeRate >= 75.0) EmeraldAccent else WarningAmber,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Tested: $totalTested  •  Matches: $agreements  •  Disagreements: $disagreements",
-                            color = TextPrimary,
-                            fontSize = 12.sp
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = lastSummary,
-                            color = TextSecondary,
-                            fontSize = 11.sp
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { refreshTick += 1 },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Refresh Results", fontSize = 11.sp)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                        try {
-                                            val memFile = java.io.File(cmpCtx.filesDir, "bot_data/LIVE_ACCOUNT/ai_copilot_memory.json")
-                                            if (memFile.exists()) {
-                                                val root = org.json.JSONObject(memFile.readText(Charsets.UTF_8))
-                                                root.remove("shadow_compare")
-                                                memFile.writeText(root.toString(2), Charsets.UTF_8)
-                                            }
-                                        } catch (_: Throwable) {}
-                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                            totalTested = 0
-                                            agreements = 0
-                                            disagreements = 0
-                                            agreeRate = 100.0
-                                            lastSummary = "Comparison history cleared."
-                                            diffRows = emptyList()
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Clear History", color = AlertRed, fontSize = 11.sp)
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Text(
-                        text = "DISAGREEMENTS & LAYER 1 IMPROVEMENT TIPS (${diffRows.size})",
-                        color = WarningAmber,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                    SettingsOptionCard(
+                        icon = Icons.Default.Warning,
+                        title = "Error Logs",
+                        summary = if (userErrCount > 0) "$userErrCount ERR ? Server/sync error(s) recorded ? Tap to inspect" else "OK ? No server or sync errors recorded",
+                        accentColor = if (userErrCount > 0) AlertRed else EmeraldAccent,
+                        onClick = { activeSection = SettingsSection.ERROR_LOGS }
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    if (diffRows.isEmpty()) {
-                        TradingCard {
-                            Text(
-                                text = "No Layer 1 vs Gemini disagreements recorded yet. When Layer 1 and Gemini disagree on a trade, Agentic AI will explain why and show how to upgrade Layer 1 here.",
-                                color = TextSecondary,
-                                fontSize = 11.sp
-                            )
-                        }
-                    } else {
-                        diffRows.forEach { entry ->
-                            TradingCard(borderColor = WarningAmber.copy(alpha = 0.35f)) {
-                                Text(text = entry, color = TextPrimary, fontSize = 11.sp)
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                        }
-                    }
+                }
+                item {
+                    SettingsOptionCard(
+                        icon = Icons.Default.SupportAgent,
+                        title = "Support & Admin Chat",
+                        summary = "Chat directly with Admin for subscription, payment & setup help",
+                        accentColor = EmeraldAccent,
+                        onClick = { activeSection = SettingsSection.SUPPORT_CHAT }
+                    )
+                }
+                item {
+                    SettingsOptionCard(
+                        icon = Icons.Default.Info,
+                        title = "About",
+                        summary = "Full Guide: Modes, Dual-Gear (G1/G2), AIs, Self-Learning & Every Option",
+                        accentColor = EmeraldAccent,
+                        onClick = { activeSection = SettingsSection.ABOUT }
+                    )
                 }
             }
+
 
             SettingsSection.BOT_LOGS -> {
                 item {
                     val ctx = androidx.compose.ui.platform.LocalContext.current
                     val prefs = remember { ctx.getSharedPreferences("autonomous_bot_prefs", android.content.Context.MODE_PRIVATE) }
                     var logsEnabled by remember { mutableStateOf(prefs.getBoolean("bot_logs_enabled", true)) }
+                    var blockedTradeNotifsEnabled by remember { mutableStateOf(prefs.getBoolean("blocked_trade_notifs_enabled", true)) }
                     var logLines by remember { mutableStateOf<List<String>>(emptyList()) }
                     var lastRefreshClock by remember { mutableStateOf("--:--:--") }
 
@@ -539,6 +508,39 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Blocked Trade Notifications",
+                                        color = TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Show push notifications when a trade signal is blocked by a guardrail",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Switch(
+                                    checked = blockedTradeNotifsEnabled,
+                                    onCheckedChange = { checked ->
+                                        blockedTradeNotifsEnabled = checked
+                                        prefs.edit().putBoolean("blocked_trade_notifs_enabled", checked).apply()
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = PrimaryCanvas,
+                                        checkedTrackColor = EmeraldAccent
+                                    )
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
                                     text = "Updated: $lastRefreshClock (${logLines.size} entries)",
                                     color = TextMuted,
@@ -604,6 +606,280 @@ fun SettingsScreen(
                 }
             }
 
+            SettingsSection.SUBSCRIPTION -> {
+                item {
+                    val subCtx = androidx.compose.ui.platform.LocalContext.current
+                    val subScope = rememberCoroutineScope()
+                    var subState by remember {
+                        mutableStateOf(com.autonomous.aitrading.security.DeviceAccessManager.getUserSubscriptionState(subCtx))
+                    }
+                    var utrInput by remember { mutableStateOf("") }
+                    var subFeedback by remember { mutableStateOf<String?>(null) }
+                    var subIsError by remember { mutableStateOf(false) }
+                    var isSyncingSub by remember { mutableStateOf(false) }
+
+                    LaunchedEffect(Unit) {
+                        while (true) {
+                            subState = com.autonomous.aitrading.security.DeviceAccessManager.refreshSubscriptionAndPaymentState(subCtx)
+                            kotlinx.coroutines.delay(4_000L)
+                        }
+                    }
+
+                    val upiLauncher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.StartActivityForResult()
+                    ) { res ->
+                        val raw = res.data?.getStringExtra("response").orEmpty()
+                        val stExtra = res.data?.getStringExtra("Status").orEmpty()
+                        var parsedStatus = stExtra
+                        var parsedRef = res.data?.getStringExtra("txnRef")
+                            ?: res.data?.getStringExtra("txnId")
+                            ?: res.data?.getStringExtra("ApprovalRefNo")
+                            ?: ""
+                        if (raw.isNotBlank()) {
+                            raw.split("&").forEach { pair ->
+                                val eq = pair.indexOf('=')
+                                if (eq > 0) {
+                                    val k = pair.substring(0, eq).trim().lowercase()
+                                    val v = pair.substring(eq + 1).trim()
+                                    if (k == "status" && v.isNotBlank()) parsedStatus = v
+                                    if ((k == "txnref" || k == "txnid" || k == "approvalrefno") && v.isNotBlank()) parsedRef = v
+                                }
+                            }
+                        }
+                        if (parsedRef.isNotBlank() && utrInput.isBlank()) {
+                            utrInput = parsedRef
+                        }
+                        if (parsedStatus.equals("FAILURE", ignoreCase = true) || parsedStatus.equals("FAILED", ignoreCase = true)) {
+                            subIsError = true
+                            subFeedback = "UPI payment was cancelled or failed. Please try again."
+                        } else {
+                            subIsError = false
+                            subFeedback = "Returned from UPI app. Please upload your payment screenshot below ? within 24 hrs (or sometimes within 48 hrs, mostly within 24 hrs) your account will get activated."
+                        }
+                    }
+
+                    val setDevId = remember { com.autonomous.aitrading.security.DeviceAccessManager.getDeviceId(subCtx) }
+                    val amountLockedSetUri = remember(subState.upiId, subState.payeeName, subState.currentPriceInr, setDevId, subState.cycle) {
+                        com.autonomous.aitrading.security.UpiQrGenerator.buildAmountLockedUpiUri(
+                            upiId = subState.upiId,
+                            payeeName = subState.payeeName,
+                            amountInr = subState.currentPriceInr,
+                            deviceId = setDevId,
+                            cycle = subState.cycle
+                        )
+                    }
+                    val decodedQrBitmap = remember(amountLockedSetUri, subState.upiQrBase64) {
+                        val dynamicBmp = com.autonomous.aitrading.security.UpiQrGenerator.generateQrBitmap(amountLockedSetUri, 420)
+                        if (dynamicBmp != null) {
+                            dynamicBmp.asImageBitmap()
+                        } else {
+                            try {
+                                val b64 = subState.upiQrBase64.substringAfter("base64,", subState.upiQrBase64).trim()
+                                if (b64.isNotBlank()) {
+                                    val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                } else null
+                            } catch (_: Throwable) { null }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TradingCard {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("SUBSCRIPTION & PLAN STATUS", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                    StatusBadge(
+                                        text = if (subState.status == "ACTIVE") "ACTIVE (${subState.daysRemaining}D LEFT)" else subState.status,
+                                        color = if (subState.status == "ACTIVE") EmeraldAccent else WarningAmber
+                                    )
+                                }
+                                Text(
+                                    text = "Device ID: ${com.autonomous.aitrading.security.DeviceAccessManager.getDeviceId(subCtx)} • Cycle #${subState.cycle} • Plan Price: INR ${subState.currentPriceInr} / 31 days",
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text("Auto-syncing plan price, UPI QR & subscription status live.", color = TextSecondary, fontSize = 10.sp)
+                            }
+                        }
+
+                        TradingCard {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("ADMIN UPI QR CODE & INSTANT PAYMENT", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                if (decodedQrBitmap != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(androidx.compose.ui.graphics.Color.White)
+                                            .padding(10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        androidx.compose.foundation.Image(
+                                            bitmap = decodedQrBitmap,
+                                            contentDescription = "Admin UPI QR Code",
+                                            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 170.dp, max = 280.dp)
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = if (subState.upiId.isNotBlank()) "QR image not uploaded by Admin — use UPI ID or Pay button below."
+                                               else "Waiting for Admin UPI ID & QR sync. Tap 'Sync UPI QR & Plan from Admin' above.",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+
+                                if (subState.upiId.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(ElevatedSubSurface)
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("Admin UPI ID: ${subState.upiId}", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            Text("Payee: ${subState.payeeName}", color = TextSecondary, fontSize = 10.sp)
+                                        }
+                                        TextButton(onClick = {
+                                            val cm = subCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                            cm.setPrimaryClip(android.content.ClipData.newPlainText("UPI ID", subState.upiId))
+                                            subIsError = false
+                                            subFeedback = "Copied UPI ID: ${subState.upiId}"
+                                        }) {
+                                            Text("Copy", color = EmeraldAccent, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+
+                                    fun launchSetUpiApp(pkgName: String?) {
+                                        try {
+                                            val uri = android.net.Uri.parse(amountLockedSetUri)
+                                            if (!pkgName.isNullOrBlank()) {
+                                                val direct = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply { setPackage(pkgName) }
+                                                if (direct.resolveActivity(subCtx.packageManager) != null) {
+                                                    upiLauncher.launch(direct)
+                                                    return
+                                                }
+                                            }
+                                            val fallback = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
+                                            upiLauncher.launch(android.content.Intent.createChooser(fallback, "Pay INR ${subState.currentPriceInr} via UPI"))
+                                        } catch (_: Throwable) {
+                                            subIsError = true
+                                            subFeedback = "No UPI app installed on this phone. Scan the QR code above with GPay / PhonePe / Paytm."
+                                        }
+                                    }
+
+                                    Text("PAY INR ${subState.currentPriceInr} DIRECTLY VIA UPI APP", color = EmeraldAccent, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { launchSetUpiApp("com.phonepe.app") },
+                                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("PhonePe", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+                                        Button(
+                                            onClick = { launchSetUpiApp("com.google.android.apps.nbu.paisa.user") },
+                                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Google Pay", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+                                    }
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { launchSetUpiApp("net.one97.paytm") },
+                                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Paytm", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+                                        OutlinedButton(
+                                            onClick = { launchSetUpiApp(null) },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Other UPI App", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+                                    }
+                                }
+
+                                var setSizeAlertMsg by remember { mutableStateOf<String?>(null) }
+                                if (setSizeAlertMsg != null) {
+                                    AlertDialog(
+                                        onDismissRequest = { setSizeAlertMsg = null },
+                                        containerColor = CardSurface,
+                                        title = { Text("Screenshot Too Large", color = AlertRed, fontWeight = FontWeight.ExtraBold) },
+                                        text = { Text(setSizeAlertMsg!!, color = TextPrimary, fontSize = 12.sp) },
+                                        confirmButton = {
+                                            TextButton(onClick = { setSizeAlertMsg = null }) {
+                                                Text("OK", color = EmeraldAccent, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    )
+                                }
+                                val setScreenshotPicker = rememberLauncherForActivityResult(
+                                    ActivityResultContracts.GetContent()
+                                ) { uri ->
+                                    if (uri != null) {
+                                        subScope.launch {
+                                            isSyncingSub = true
+                                            val upRes = com.autonomous.aitrading.security.DeviceAccessManager.submitPaymentScreenshot(subCtx, uri, utrInput)
+                                            upRes.onSuccess { msg ->
+                                                subIsError = false
+                                                subFeedback = msg
+                                            }.onFailure { err ->
+                                                val m = err.message ?: "Upload failed"
+                                                subIsError = true
+                                                subFeedback = m
+                                                if (m.contains("15 MB")) setSizeAlertMsg = m
+                                            }
+                                            isSyncingSub = false
+                                        }
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = utrInput,
+                                    onValueChange = { utrInput = it },
+                                    label = { Text("Optional: 12-Digit UTR Number (Auto-read from screenshot)", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Button(
+                                    onClick = { setScreenshotPicker.launch("image/*") },
+                                    enabled = !isSyncingSub,
+                                    colors = ButtonDefaults.buttonColors(containerColor = WarningAmber, contentColor = PrimaryCanvas),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (isSyncingSub) "UPLOADING SCREENSHOT..." else "UPLOAD PAYMENT SCREENSHOT", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                }
+                                Text(
+                                    text = "Note: After payment screenshot submission, within 24 hrs (or sometimes within 48 hrs, mostly within 24 hrs) your account will get activated. You can upload a photo under 15 MB (max 20 MB limit).",
+                                    color = WarningAmber,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp
+                                )
+
+                                if (subFeedback != null) {
+                                    Text(
+                                        text = subFeedback!!,
+                                        color = if (subIsError) AlertRed else EmeraldAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             SettingsSection.API -> {
                 item {
                     var apiKey by remember(uiState.activeAccount) { mutableStateOf(acct.bybitApiKey) }
@@ -660,6 +936,25 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AlertRed.copy(alpha = 0.14f))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.Warning, contentDescription = null, tint = AlertRed, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "Security Warning: Enable Contract / Trade permissions only. DO NOT enable Withdrawal while creating your Bybit API key.",
+                                color = WarningAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 15.sp
+                            )
+                        }
 
                         val apiCtx = LocalContext.current
                         val apiBridge = remember { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(apiCtx) }
@@ -797,19 +1092,27 @@ fun SettingsScreen(
                     var importedNetPnlOverride by remember(uiState.activeAccount) {
                         mutableStateOf(settingsBridge.getImportedModelNetPnl(uiState.activeAccount))
                     }
-                    val modelNetPnlText = importedNetPnlOverride?.let {
+                    val fallbackComparisons = uiState.coinModelComparisons.filter {
+                        if (isLive) it.liveWinRatePct > 0.0 || it.liveNetPnlUsdt != 0.0
+                        else it.paperWinRatePct > 0.0 || it.paperNetPnlUsdt != 0.0
+                    }
+                    val effectiveNetPnl = importedNetPnlOverride ?: if (fallbackComparisons.isNotEmpty()) {
+                        fallbackComparisons.sumOf { if (isLive) it.liveNetPnlUsdt else it.paperNetPnlUsdt }
+                    } else null
+                    val modelNetPnlText = effectiveNetPnl?.let {
                         String.format(Locale.US, "%+.2f USDT", it)
                     } ?: "Not in Model"
-                    val liveAvgWr = if (importedStatsOverride.length() > 0) {
-                        var sum = 0.0
-                        for (i in 0 until importedStatsOverride.length()) {
-                            sum += importedStatsOverride.getJSONObject(i).optDouble("win_rate_pct", 0.0)
+                    val liveAvgWr = run {
+                        val validStats = (0 until importedStatsOverride.length())
+                            .map { importedStatsOverride.getJSONObject(it).optDouble("win_rate_pct", 0.0) }
+                            .filter { it > 0.0 }
+                        when {
+                            validStats.isNotEmpty() -> validStats.average()
+                            fallbackComparisons.isNotEmpty() -> fallbackComparisons.map {
+                                if (isLive) it.liveWinRatePct else it.paperWinRatePct
+                            }.average()
+                            else -> 0.0
                         }
-                        sum / importedStatsOverride.length()
-                    } else if (uiState.coinModelComparisons.isNotEmpty()) {
-                        uiState.coinModelComparisons.sumOf { it.liveWinRatePct } / uiState.coinModelComparisons.size
-                    } else {
-                        0.0
                     }
 
                     val modelPickerLauncher = rememberLauncherForActivityResult(
@@ -1225,7 +1528,7 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "AUTOMATION MODE: ${if (isAiMode) "AI COPILOT" else "MANUAL"}",
+                                    text = "AUTOMATION MODE: ${if (isAiMode) "AGENTIC AI" else "MANUAL"}",
                                     color = TextPrimary,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold
@@ -1265,7 +1568,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Optional free Google AI Studio key (gemini-3.8-flash / 3.5-flash-lite). Searches once/day for new strategies, tests on Paper coins & auto-adopts winners. If blank, AI Copilot uses the 31 built-in strategies.",
+                            text = "Optional free Google AI Studio key (gemini-3.8-flash / 3.5-flash-lite). Searches once/day for new strategies, tests on Paper coins & auto-adopts winners. If blank, Agentic AI runs 100% locally with the 31 built-in strategies and Layer 1 Human Brain.",
                             color = TextSecondary,
                             fontSize = 11.sp
                         )
@@ -1309,9 +1612,149 @@ fun SettingsScreen(
                     }
                 }
             }
+            SettingsSection.LAYER1_COMPARE -> {
+                item {
+                    val l1Ctx = androidx.compose.ui.platform.LocalContext.current
+                    val l1Bridge = remember { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(l1Ctx) }
+                    var shadowCompareOn by remember { mutableStateOf(l1Bridge.isGeminiShadowCompareEnabled()) }
+
+                    TradingCard(borderColor = EmeraldAccent.copy(alpha = 0.45f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "LAYER 1 HUMAN PRICE-ACTION BRAIN ($0 LOCAL)",
+                                    color = EmeraldAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Text(
+                                    text = "Evaluates multi-timeframe structure, liquidity sweeps, ATR regime & orderflow locally before any trade.",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            StatusBadge(text = "ACTIVE", color = EmeraldAccent)
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ElevatedSubSurface)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("Gemini Shadow Comparison Mode", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Logs side-by-side diffs between Layer 1 local brain and Gemini AI without risking orders", color = TextSecondary, fontSize = 10.sp)
+                            }
+                            Switch(
+                                checked = shadowCompareOn,
+                                onCheckedChange = { checked ->
+                                    shadowCompareOn = checked
+                                    l1Bridge.setGeminiShadowCompareEnabled(checked)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
             SettingsSection.GITHUB -> {
+                item(key = "all_five_modules_card") {
+
+                    TradingCard(borderColor = EmeraldAccent.copy(alpha = 0.50f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "ALL 5 AI & BOT CODES SYNC",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            StatusBadge(
+                                text = "PAPER & LIVE",
+                                color = EmeraldAccent
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ElevatedSubSurface)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(text = "Synced Scope", color = TextSecondary, fontSize = 12.sp)
+                                Text(text = "Paper + Live + 3 AI Modules", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(text = "Sync Status", color = TextSecondary, fontSize = 12.sp)
+                                Text(
+                                    text = allFiveStatus,
+                                    color = EmeraldAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                if (!com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(allCtx)) {
+                                    showActivationDialog = true
+                                } else {
+                                    performRealGithubSyncNow()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EmeraldAccent,
+                                contentColor = PrimaryCanvas
+                            )
+                        ) {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "SYNC ALL 5 AI & BOT CODES NOW",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
                 item {
                     val botFileName = if (isLive) "live_bot.py" else "paper_bot.py"
+                    val cleanBotLastUpdated = remember(botFileName, githubConfig.lastSyncedStatus, allFiveStatus, hasRealCode) {
+                        val raw = githubConfig.lastSyncedStatus
+                            .replace("All 5 AI/Bot modules synced", botFileName)
+                            .replace(" \u2022 ", " \u2022 ")
+                        if (raw.startsWith(botFileName) && raw.contains("\u2022")) {
+                            raw
+                        } else {
+                            allBridge.getGitHubConfig(uiState.activeAccount).lastSyncedStatus.replace(" \u2022 ", " \u2022 ")
+                        }
+                    }
 
                     TradingCard(borderColor = if (isLive) AlertRed.copy(alpha = 0.45f) else CardBorder) {
                         Row(
@@ -1355,7 +1798,7 @@ fun SettingsScreen(
                             ) {
                                 Text(text = "Last Updated", color = TextSecondary, fontSize = 12.sp)
                                 Text(
-                                    text = githubConfig.lastSyncedStatus,
+                                    text = cleanBotLastUpdated,
                                     color = if (isLive) WarningAmber else EmeraldAccent,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -1365,16 +1808,11 @@ fun SettingsScreen(
 
                         Button(
                             onClick = {
-                                val nowStamp = java.text.SimpleDateFormat("dd MMM yyyy, hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
-                                onSyncGithubRepo(
-                                    uiState.activeAccount,
-                                    GitHubRepoConfigUi(
-                                        repoUrl = com.autonomous.aitrading.bridge.BotRuntimeBridge.FIXED_GITHUB_REPO_URL,
-                                        branch = githubConfig.branch.ifBlank { "main" },
-                                        secretKey = githubConfig.secretKey,
-                                        lastSyncedStatus = "Updated: $nowStamp"
-                                    )
-                                )
+                                if (!com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(allCtx)) {
+                                    showActivationDialog = true
+                                } else {
+                                    performRealGithubSyncNow()
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
@@ -1393,6 +1831,127 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                val sharedGithubModules = listOf(
+                    Triple("ai_regime_copilot.py", "AI COPILOT CODE SYNC", "AGENTIC AI"),
+                    Triple("dynamic_bot_runner.py", "RUNTIME BRIDGE SYNC", "PYTHON BRIDGE"),
+                    Triple("radar_engine.py", "RADAR ENGINE SYNC", "SIGNAL RADAR")
+                )
+
+                sharedGithubModules.forEach { (modFileName, cardHeader, badgeLabel) ->
+                    item(key = modFileName) {
+                    val modCtx = LocalContext.current
+                    val modBridge = remember { com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(modCtx) }
+                    val modScope = rememberCoroutineScope()
+                    var modStatusText by remember(modFileName, githubConfig.lastSyncedStatus) {
+                        mutableStateOf(modBridge.getSharedModuleSyncStatus(modFileName))
+                    }
+                    var isModSyncing by remember(modFileName) { mutableStateOf(false) }
+
+                    TradingCard(borderColor = if (isLive) AlertRed.copy(alpha = 0.45f) else CardBorder) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = cardHeader,
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            StatusBadge(
+                                text = badgeLabel,
+                                color = if (isLive) AlertRed else EmeraldAccent
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ElevatedSubSurface)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(text = "Bot File Name", color = TextSecondary, fontSize = 12.sp)
+                                Text(text = modFileName, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(text = "Last Updated", color = TextSecondary, fontSize = 12.sp)
+                                Text(
+                                    text = modStatusText,
+                                    color = if (isLive) WarningAmber else EmeraldAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                if (!com.autonomous.aitrading.security.DeviceAccessManager.isGithubActivated(allCtx)) {
+                                    showActivationDialog = true
+                                } else {
+
+                                if (!isModSyncing && !isSyncingAllFive) {
+                                    isModSyncing = true
+                                    modStatusText = "Syncing $modFileName..."
+                                    modScope.launch {
+                                        try {
+                                            val activeSecret = githubConfig.secretKey.ifBlank {
+                                                if (isLive) uiState.paperGithubConfig.secretKey else uiState.liveGithubConfig.secretKey
+                                            }
+                                            val res = modBridge.syncSingleSharedModuleFromGithub(
+                                                fileName = modFileName,
+                                                branch = githubConfig.branch.ifBlank { "main" },
+                                                secretKey = activeSecret
+                                            )
+                                            modStatusText = if (res.optBoolean("ok", false)) {
+                                                hasRealCode = com.autonomous.aitrading.security.DeviceAccessManager.hasRealSyncedCodeOnDevice(allCtx)
+                                                allFiveStatus = allBridge.getAllFiveModulesSyncStatus()
+                                                res.optString("status_label", modBridge.getSharedModuleSyncStatus(modFileName))
+                                            } else {
+                                                "Error: ${res.optString("error", "Sync failed")}"
+                                            }
+                                        } catch (t: Throwable) {
+                                            modStatusText = "Sync error: ${t.message ?: "Failed"}"
+                                        } finally {
+                                            isModSyncing = false
+                                        }
+                                    }
+                                }
+                            
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isLive) AlertRed else EmeraldAccent,
+                                contentColor = if (isLive) TextPrimary else PrimaryCanvas
+                            )
+                        ) {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "SYNC $modFileName NOW",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    }
+                }
             }
 
             SettingsSection.GOOGLE_DRIVE -> {
@@ -1401,38 +1960,43 @@ fun SettingsScreen(
                     val scope = rememberCoroutineScope()
                     val driveManager = remember { GoogleDriveSyncManager(context) }
 
-                    LaunchedEffect(Unit) {
-                        if (!driveConfig.isConnected && driveManager.isSavedConnected()) {
-                            val savedEmail = driveManager.getSavedConnectedEmail()
-                            onUpdateGoogleDriveConfig(
-                                driveConfig.copy(
-                                    connectedEmail = savedEmail,
-                                    isConnected = true,
-                                    lastSyncStatus = "Connected ($savedEmail) • Local + Drive Sync Active"
-                                )
-                            )
+                    suspend fun performInitialDriveSync(token: String) {
+                        val initPayload = org.json.JSONObject().apply {
+                            put("app", "AutonomousAITrading")
+                            put("synced_at", System.currentTimeMillis())
+                            put("paper_equity", uiState.paperState.totalEquity)
+                            put("live_equity", uiState.liveState.totalEquity)
+                            put("paper_coins", org.json.JSONArray(uiState.paperCoins))
+                            put("live_coins", org.json.JSONArray(uiState.liveTrainedCoins))
+                        }.toString(2)
+                        val res = driveManager.syncAllAppBackupsToDrive(
+                            accessToken = token,
+                            syncReports = driveConfig.syncReports,
+                            syncMlModels = driveConfig.syncMlModels,
+                            syncAppData = driveConfig.syncAppData,
+                            reportsSnapshotJson = initPayload
+                        )
+                        val sdf = SimpleDateFormat("HH:mm 'UTC'", Locale.US).apply {
+                            timeZone = TimeZone.getTimeZone("UTC")
                         }
+                        val now = sdf.format(Date())
+                        val status = res.fold(
+                            onSuccess = { "Connected \u2022 $it \u2022 $now" },
+                            onFailure = { "Drive Upload Error: ${it.message}" }
+                        )
+                        onUpdateGoogleDriveConfig(
+                            driveConfig.copy(
+                                connectedEmail = "Google Drive Authorized",
+                                isConnected = true,
+                                lastSyncStatus = status
+                            )
+                        )
                     }
 
-                    val accountPickerLauncher = rememberLauncherForActivityResult(
-                        contract = ActivityResultContracts.StartActivityForResult()
-                    ) { activityResult ->
-                        val chosenEmail = activityResult.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)
-                        if (activityResult.resultCode == Activity.RESULT_OK && !chosenEmail.isNullOrBlank()) {
-                            driveManager.saveConnectedAccount(chosenEmail)
-                            onUpdateGoogleDriveConfig(
-                                driveConfig.copy(
-                                    connectedEmail = chosenEmail,
-                                    isConnected = true,
-                                    lastSyncStatus = "Connected ($chosenEmail) • Local + Drive Sync Active"
-                                )
-                            )
-                        } else {
-                            onUpdateGoogleDriveConfig(
-                                driveConfig.copy(
-                                    lastSyncStatus = "Select a Google account on your device to link Drive backup"
-                                )
-                            )
+                    LaunchedEffect(Unit) {
+                        val loaded = driveManager.loadConfig()
+                        if (loaded != driveConfig) {
+                            onUpdateGoogleDriveConfig(loaded)
                         }
                     }
 
@@ -1448,40 +2012,116 @@ fun SettingsScreen(
                                     driveConfig.copy(
                                         connectedEmail = "Google Drive Authorized",
                                         isConnected = true,
-                                        lastSyncStatus = "Connected • Creating /AutonomousAITrading/ folder on Drive..."
+                                        lastSyncStatus = "Connected \u2022 Creating /AutonomousAITrading/ folder on Drive..."
                                     )
                                 )
-                                scope.launch {
-                                    val initPayload = org.json.JSONObject().apply {
-                                        put("app", "AutonomousAITrading")
-                                        put("connected_at", System.currentTimeMillis())
-                                        put("paper_coins", org.json.JSONArray(uiState.paperCoins))
-                                        put("live_coins", org.json.JSONArray(uiState.liveTrainedCoins))
-                                    }.toString(2)
-                                    val res = driveManager.syncAllAppBackupsToDrive(
-                                        accessToken = token,
-                                        syncReports = true,
-                                        syncMlModels = true,
-                                        syncAppData = true,
-                                        reportsSnapshotJson = initPayload
-                                    )
-                                    val status = res.fold(
-                                        onSuccess = { "Connected • $it" },
-                                        onFailure = { "Connected • Folder init: ${it.message}" }
-                                    )
-                                    onUpdateGoogleDriveConfig(
-                                        driveConfig.copy(
-                                            connectedEmail = "Google Drive Authorized",
-                                            isConnected = true,
-                                            lastSyncStatus = status
-                                        )
-                                    )
-                                }
+                                scope.launch { performInitialDriveSync(token) }
                             } else {
-                                accountPickerLauncher.launch(driveManager.createGoogleAccountPickerIntent())
+                                onUpdateGoogleDriveConfig(
+                                    driveConfig.copy(
+                                        isConnected = false,
+                                        lastSyncStatus = "Google Drive consent returned no access token. Please tap Sign in again."
+                                    )
+                                )
                             }
                         } else {
-                            accountPickerLauncher.launch(driveManager.createGoogleAccountPickerIntent())
+                            val diagMsg = driveManager.diagnoseCanceledAuthIntent(activityResult.data)
+                            onUpdateGoogleDriveConfig(
+                                driveConfig.copy(
+                                    isConnected = false,
+                                    lastSyncStatus = diagMsg
+                                )
+                            )
+                        }
+                    }
+
+                    val createDriveBackupLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("application/json")
+                    ) { uri ->
+                        if (uri != null) {
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                try {
+                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                    val histFile = java.io.File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_reports_history.json")
+                                    val histJson = if (histFile.exists()) {
+                                        try { org.json.JSONObject(histFile.readText(Charsets.UTF_8)) } catch (_: Exception) { org.json.JSONObject() }
+                                    } else {
+                                        org.json.JSONObject()
+                                    }
+                                    val payload = org.json.JSONObject().apply {
+                                        put("app", "AutonomousAITrading")
+                                        put("exported_at", System.currentTimeMillis())
+                                        put("paper_equity", uiState.paperState.totalEquity)
+                                        put("live_equity", uiState.liveState.totalEquity)
+                                        put("paper_coins", org.json.JSONArray(uiState.paperCoins))
+                                        put("live_coins", org.json.JSONArray(uiState.liveTrainedCoins))
+                                        put("live_reports_history", histJson)
+                                    }.toString(2)
+
+                                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                                        out.write(payload.toByteArray(Charsets.UTF_8))
+                                    }
+                                    val backupDir = java.io.File(context.getExternalFilesDir(null) ?: context.filesDir, "backups")
+                                    backupDir.mkdirs()
+                                    java.io.File(backupDir, "AutonomousAITrading_Backup_$stamp.json").writeText(payload, Charsets.UTF_8)
+
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        onUpdateGoogleDriveConfig(
+                                            driveConfig.copy(
+                                                connectedEmail = "Google Drive & Android Auto-Backup",
+                                                isConnected = true,
+                                                lastSyncStatus = "Backup saved to Google Drive / Files ($stamp)"
+                                            )
+                                        )
+                                    }
+                                } catch (e: Exception) {
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        onUpdateGoogleDriveConfig(
+                                            driveConfig.copy(lastSyncStatus = "Backup error: ${e.message}")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val restoreDriveBackupLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri != null) {
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                try {
+                                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                        ?: throw IllegalStateException("Unable to read selected backup file")
+                                    val rootObj = org.json.JSONObject(raw)
+                                    val pCoinsArr = rootObj.optJSONArray("paper_coins")
+                                    if (pCoinsArr != null && pCoinsArr.length() > 0) {
+                                        val botPrefs = context.getSharedPreferences("autonomous_bot_prefs", android.content.Context.MODE_PRIVATE)
+                                        botPrefs.edit().putString("PAPER_persisted_coins", pCoinsArr.toString()).apply()
+                                    }
+                                    val histObj = rootObj.optJSONObject("live_reports_history")
+                                    if (histObj != null && histObj.has("trades")) {
+                                        val histFile = java.io.File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_reports_history.json")
+                                        histFile.parentFile?.mkdirs()
+                                        histFile.writeText(histObj.toString(2), Charsets.UTF_8)
+                                    }
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        onUpdateGoogleDriveConfig(
+                                            driveConfig.copy(
+                                                connectedEmail = "Google Drive & Android Auto-Backup",
+                                                isConnected = true,
+                                                lastSyncStatus = "Backup restored successfully from Google Drive / Files"
+                                            )
+                                        )
+                                    }
+                                } catch (e: Exception) {
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        onUpdateGoogleDriveConfig(
+                                            driveConfig.copy(lastSyncStatus = "Restore error: ${e.message}")
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1492,243 +2132,54 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "GOOGLE DRIVE CLOUD & LOCAL STORAGE",
+                                text = "GOOGLE DRIVE & DEVICE BACKUP",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             StatusBadge(
-                                text = if (driveConfig.isConnected) "CONNECTED" else "NOT LINKED",
-                                color = if (driveConfig.isConnected) EmeraldAccent else WarningAmber
-                            )
-                        }
-
-                        if (!driveConfig.isConnected) {
-                            Button(
-                                onClick = {
-                                    scope.launch {
-                                        try {
-                                            val result = driveManager.requestDriveAuthorization()
-                                            if (result.hasResolution()) {
-                                                val pendingIntent = result.pendingIntent
-                                                if (pendingIntent != null) {
-                                                    authLauncher.launch(
-                                                        IntentSenderRequest.Builder(pendingIntent.intentSender).build()
-                                                    )
-                                                } else {
-                                                    accountPickerLauncher.launch(driveManager.createGoogleAccountPickerIntent())
-                                                }
-                                            } else if (!result.accessToken.isNullOrBlank()) {
-                                                onUpdateGoogleDriveConfig(
-                                                    driveConfig.copy(
-                                                        connectedEmail = "Google Drive Authorized",
-                                                        isConnected = true,
-                                                        lastSyncStatus = "Connected to Google Drive • Auto-sync active"
-                                                    )
-                                                )
-                                            } else {
-                                                accountPickerLauncher.launch(driveManager.createGoogleAccountPickerIntent())
-                                            }
-                                        } catch (_: Exception) {
-                                            // Fallback to Android Google Account Chooser when Play Services OAuth SHA-1 is unconfigured
-                                            try {
-                                                accountPickerLauncher.launch(driveManager.createGoogleAccountPickerIntent())
-                                            } catch (e2: Exception) {
-                                                onUpdateGoogleDriveConfig(
-                                                    driveConfig.copy(
-                                                        lastSyncStatus = "Account picker unavailable: ${e2.localizedMessage ?: "No Google account on device"}"
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas)
-                            ) {
-                                Icon(Icons.Default.AddToDrive, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("SIGN IN WITH GOOGLE (1-TAP CONNECT)", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ElevatedSubSurface)
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = driveConfig.connectedEmail,
-                                        color = TextPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "Dual Storage: context.filesDir + Drive /AutonomousAITrading/",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                TextButton(
-                                    onClick = {
-                                        driveManager.saveConnectedAccount("", "")
-                                        onUpdateGoogleDriveConfig(
-                                            driveConfig.copy(
-                                                connectedEmail = "",
-                                                isConnected = false,
-                                                lastSyncStatus = "Disconnected • Local storage active"
-                                            )
-                                        )
-                                    }
-                                ) {
-                                    Text(
-                                        text = "Disconnect",
-                                        color = AlertRed,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Automatic Local + Drive Sync", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("Automatically save & upload updates in background", color = TextSecondary, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = driveConfig.autoSyncEnabled,
-                                onCheckedChange = {
-                                    onUpdateGoogleDriveConfig(driveConfig.copy(autoSyncEnabled = it))
-                                },
-                                colors = SwitchDefaults.colors(checkedThumbColor = PrimaryCanvas, checkedTrackColor = EmeraldAccent)
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Sync Performance Reports", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("Weekly, Monthly, Yearly & Overall Paper/Live reports", color = TextSecondary, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = driveConfig.syncReports,
-                                onCheckedChange = {
-                                    onUpdateGoogleDriveConfig(driveConfig.copy(syncReports = it))
-                                },
-                                colors = SwitchDefaults.colors(checkedThumbColor = PrimaryCanvas, checkedTrackColor = EmeraldAccent)
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Sync ML Models & Weights", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("UNIFIED_PORTFOLIO_MASTER.json & XGBoost snapshots", color = TextSecondary, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = driveConfig.syncMlModels,
-                                onCheckedChange = {
-                                    onUpdateGoogleDriveConfig(driveConfig.copy(syncMlModels = it))
-                                },
-                                colors = SwitchDefaults.colors(checkedThumbColor = PrimaryCanvas, checkedTrackColor = EmeraldAccent)
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Sync Account Data & Trade History", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("Paper & Live ledger, strategy configs & error logs", color = TextSecondary, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = driveConfig.syncAppData,
-                                onCheckedChange = {
-                                    onUpdateGoogleDriveConfig(driveConfig.copy(syncAppData = it))
-                                },
-                                colors = SwitchDefaults.colors(checkedThumbColor = PrimaryCanvas, checkedTrackColor = EmeraldAccent)
+                                text = "UNLIMITED USERS",
+                                color = EmeraldAccent
                             )
                         }
 
                         Text(
-                            text = driveConfig.lastSyncStatus,
-                            color = EmeraldAccent,
-                            fontSize = 11.sp
+                            text = "Bound Account: ${com.autonomous.aitrading.security.DeviceAccessManager.getSavedUserEmail(allCtx).ifBlank { "Logged-in User" }} • Save or restore your bot coins, settings & performance reports directly to Google Drive with zero Gmail permissions required.",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
                         )
 
                         Button(
                             onClick = {
-                                scope.launch {
-                                    onUpdateGoogleDriveConfig(
-                                        driveConfig.copy(lastSyncStatus = "Uploading files to Google Drive /AutonomousAITrading/...")
-                                    )
-                                    var token = driveManager.getSavedAccessToken()
-                                    if (token.isBlank()) {
-                                        try {
-                                            val authRes = driveManager.requestDriveAuthorization()
-                                            val freshTok = authRes.accessToken ?: ""
-                                            if (freshTok.isNotBlank()) {
-                                                token = freshTok
-                                                val email = driveManager.getSavedConnectedEmail().ifBlank { "Google Drive Authorized" }
-                                                driveManager.saveConnectedAccount(email, token)
-                                            }
-                                        } catch (_: Exception) {}
-                                    }
-                                    val reportPayload = org.json.JSONObject().apply {
-                                        put("exported_at", System.currentTimeMillis())
-                                        put("paper_equity", uiState.paperState.totalEquity)
-                                        put("live_equity", uiState.liveState.totalEquity)
-                                        put("paper_coins", org.json.JSONArray(uiState.paperCoins))
-                                        put("live_coins", org.json.JSONArray(uiState.liveTrainedCoins))
-                                    }.toString(2)
-                                    val syncRes = driveManager.syncAllAppBackupsToDrive(
-                                        accessToken = token,
-                                        syncReports = driveConfig.syncReports,
-                                        syncMlModels = driveConfig.syncMlModels,
-                                        syncAppData = driveConfig.syncAppData,
-                                        reportsSnapshotJson = reportPayload
-                                    )
-                                    val sdf = SimpleDateFormat("HH:mm 'UTC'", Locale.US).apply {
-                                        timeZone = TimeZone.getTimeZone("UTC")
-                                    }
-                                    val now = sdf.format(Date())
-                                    val statusText = syncRes.fold(
-                                        onSuccess = { "$it • $now" },
-                                        onFailure = { "Drive Sync Error: ${it.message}" }
-                                    )
-                                    onUpdateGoogleDriveConfig(
-                                        driveConfig.copy(
-                                            isConnected = token.isNotBlank() || driveConfig.isConnected,
-                                            lastSyncStatus = statusText
-                                        )
-                                    )
-                                }
+                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                createDriveBackupLauncher.launch("AutonomousAITrading_Backup_$stamp.json")
                             },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas)
                         ) {
-                            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.AddToDrive, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("SAVE LOCALLY & SYNC TO DRIVE NOW", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("SAVE BACKUP TO GOOGLE DRIVE", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                restoreDriveBackupLauncher.launch(arrayOf("application/json", "*/*"))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("RESTORE BACKUP FROM GOOGLE DRIVE", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        if (driveConfig.lastSyncStatus.isNotBlank()) {
+                            Text(
+                                text = driveConfig.lastSyncStatus,
+                                color = EmeraldAccent,
+                                fontSize = 11.sp
+                            )
                         }
                     }
                 }
@@ -1905,6 +2356,370 @@ fun SettingsScreen(
                                 colors = SwitchDefaults.colors(checkedThumbColor = PrimaryCanvas, checkedTrackColor = EmeraldAccent)
                             )
                         }
+                    }
+                }
+            }
+
+            SettingsSection.ERROR_LOGS -> {
+                item {
+                    var errLogs by remember {
+                        mutableStateOf(com.autonomous.aitrading.security.UserErrorLogger.getLogs(allCtx))
+                    }
+                    val isSrvConnected = com.autonomous.aitrading.security.DeviceAccessManager.isAdminServerReachable(allCtx)
+
+                    TradingCard(borderColor = if (errLogs.isNotEmpty() || !isSrvConnected) AlertRed.copy(alpha = 0.5f) else EmeraldAccent.copy(alpha = 0.45f)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("SERVER & APP ERROR LOGS", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                StatusBadge(
+                                    text = if (isSrvConnected) "SERVER CONNECTED" else "SERVER NOT CONNECTED",
+                                    color = if (isSrvConnected) EmeraldAccent else AlertRed
+                                )
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        allScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            com.autonomous.aitrading.security.DeviceAccessManager.discoverSelfHostedAdminServer(allCtx, forceRescan = true)
+                                            com.autonomous.aitrading.security.DeviceAccessManager.refreshSubscriptionAndPaymentState(allCtx)
+                                            val latestLogs = com.autonomous.aitrading.security.UserErrorLogger.getLogs(allCtx)
+                                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                errLogs = latestLogs
+                                            }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("RECHECK & REFRESH", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        com.autonomous.aitrading.security.UserErrorLogger.clearLogs(allCtx)
+                                        errLogs = emptyList()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("CLEAR LOGS", color = WarningAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            if (errLogs.isEmpty()) {
+                                Text(
+                                    text = "No connection or runtime errors logged.",
+                                    color = EmeraldAccent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            } else {
+                                errLogs.forEach { entry ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(ElevatedSubSurface)
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text("[${entry.category}] ${entry.severity}", color = AlertRed, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
+                                            Text(entry.timeIst, color = TextSecondary, fontSize = 9.sp)
+                                        }
+                                        Text(entry.title, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        if (entry.detail.isNotBlank()) {
+                                            Text(entry.detail, color = TextSecondary, fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingsSection.SUPPORT_CHAT -> {
+                item {
+                    val chatCtx = LocalContext.current
+                    val chatScope = rememberCoroutineScope()
+                    val myDevId = remember { com.autonomous.aitrading.security.DeviceAccessManager.getDeviceId(chatCtx) }
+                    var messages by remember { mutableStateOf<List<com.autonomous.aitrading.security.ChatMessageItem>>(emptyList()) }
+                    var draftText by remember { mutableStateOf("") }
+                    var attachedPhotoB64 by remember { mutableStateOf("") }
+                    var chatErrorMsg by remember { mutableStateOf<String?>(null) }
+                    var isSending by remember { mutableStateOf(false) }
+
+                    val supportPhotoPicker = rememberLauncherForActivityResult(
+                        ActivityResultContracts.GetContent()
+                    ) { uri ->
+                        if (uri != null) {
+                            chatScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val res = com.autonomous.aitrading.security.DeviceAccessManager.encodeChatAttachmentMax30Mb(chatCtx, uri)
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    res.onSuccess { b64 ->
+                                        attachedPhotoB64 = b64
+                                        chatErrorMsg = null
+                                    }.onFailure { err ->
+                                        chatErrorMsg = err.message ?: "Photo exceeds 30 MB limit."
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LaunchedEffect(Unit) {
+                        while (true) {
+                            messages = com.autonomous.aitrading.security.DeviceAccessManager.fetchSupportChatMessages(chatCtx, myDevId)
+                            kotlinx.coroutines.delay(5_000L)
+                        }
+                    }
+
+                    TradingCard(borderColor = EmeraldAccent.copy(alpha = 0.55f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("DIRECT SUPPORT CHAT WITH ADMIN", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                Text("Your Device ID: $myDevId", color = TextSecondary, fontSize = 10.sp)
+                            }
+                            TextButton(onClick = {
+                                chatScope.launch {
+                                    messages = com.autonomous.aitrading.security.DeviceAccessManager.fetchSupportChatMessages(chatCtx, myDevId)
+                                }
+                            }) {
+                                Text("Refresh", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        if (messages.isEmpty()) {
+                            Text(
+                                text = "Send a message or attach a gallery photo (up to 30 MB) below if you have questions about your subscription, UPI payment, or setup.",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        } else {
+                            messages.forEach { m ->
+                                val isAdmin = m.sender == "ADMIN" || m.sender == "SYSTEM"
+                                val msgBmp = remember(m.imageBase64) {
+                                    try {
+                                        if (m.imageBase64.isNotBlank()) {
+                                            val clean = m.imageBase64.substringAfter("base64,", m.imageBase64)
+                                            val bytes = android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+                                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                        } else null
+                                    } catch (_: Throwable) { null }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isAdmin) EmeraldAccent.copy(alpha = 0.14f) else ElevatedSubSurface)
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (isAdmin) "Admin" else "You",
+                                        color = if (isAdmin) EmeraldAccent else WarningAmber,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (m.text.isNotBlank()) {
+                                        Text(text = m.text, color = TextPrimary, fontSize = 12.sp)
+                                    }
+                                    if (msgBmp != null) {
+                                        androidx.compose.foundation.Image(
+                                            bitmap = msgBmp,
+                                            contentDescription = "Chat Attachment",
+                                            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 120.dp, max = 240.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(PrimaryCanvas)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (attachedPhotoB64.isNotBlank()) {
+                            val draftBmp = remember(attachedPhotoB64) {
+                                try {
+                                    val bytes = android.util.Base64.decode(attachedPhotoB64, android.util.Base64.DEFAULT)
+                                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                } catch (_: Throwable) { null }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ElevatedSubSurface)
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (draftBmp != null) {
+                                        androidx.compose.foundation.Image(
+                                            bitmap = draftBmp,
+                                            contentDescription = "Selected Photo",
+                                            modifier = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp))
+                                        )
+                                    }
+                                    Text("Photo attached (Max 30 MB)", color = EmeraldAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(onClick = { attachedPhotoB64 = "" }) {
+                                    Text("Remove", color = AlertRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (!chatErrorMsg.isNullOrBlank()) {
+                            Text(text = chatErrorMsg!!, color = AlertRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        OutlinedTextField(
+                            value = draftText,
+                            onValueChange = { draftText = it },
+                            label = { Text("Type your message to Admin...") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { supportPhotoPicker.launch("image/*") },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(0.9f)
+                            ) {
+                                Text("ATTACH PHOTO (30MB)", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = WarningAmber)
+                            }
+                            Button(
+                                onClick = {
+                                    if (draftText.isNotBlank() || attachedPhotoB64.isNotBlank()) {
+                                        chatScope.launch {
+                                            isSending = true
+                                            chatErrorMsg = null
+                                            val res = com.autonomous.aitrading.security.DeviceAccessManager.sendSupportChatMessage(
+                                                context = chatCtx,
+                                                targetDeviceId = myDevId,
+                                                isFromAdmin = false,
+                                                messageText = draftText,
+                                                imageBase64 = attachedPhotoB64
+                                            )
+                                            res.onSuccess { updated ->
+                                                messages = updated
+                                                draftText = ""
+                                                attachedPhotoB64 = ""
+                                            }.onFailure { err ->
+                                                chatErrorMsg = err.message ?: "Failed to send."
+                                            }
+                                            isSending = false
+                                        }
+                                    }
+                                },
+                                enabled = !isSending && (draftText.isNotBlank() || attachedPhotoB64.isNotBlank()),
+                                modifier = Modifier.weight(1.1f),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = PrimaryCanvas)
+                            ) {
+                                Text(if (isSending) "SENDING..." else "SEND TO ADMIN", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingsSection.ABOUT -> {
+                item {
+                    TradingCard(borderColor = EmeraldAccent.copy(alpha = 0.5f)) {
+                        Text(
+                            text = "AUTONOMOUS AI TRADING - COMPLETE SYSTEM GUIDE",
+                            color = EmeraldAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "End-to-end architecture for PAPER simulation and LIVE Bybit V5 perpetual execution using Chaquopy Python (XGBoost, Meta-Labeling, Regime & Price-Action AIs) and Jetpack Compose.",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+                item {
+                    TradingCard {
+                        Text("1. CORE MODES & WORKFLOW", color = EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "1. PAPER vs LIVE ACCOUNT: PAPER trains 135-day multi-regime history, tests strategies across 5m, 15m, 30m, 1h & 4h, and promotes qualifying winners into LIVE/UNIFIED_PORTFOLIO_MASTER.json. LIVE scans Bybit V5 linear markets, manages positions/SL/TP/trailing stops, and executes live orders when armed.\n" +
+                                   "2. AI Mode (Autonomous ON) vs Manual Mode (OFF): In AI Mode, coins, strategies, training, and Live promotions run autonomously. In Manual Mode, you control coins, strategy toggles, manual strategy additions (which persist across modes), training, and promotions.\n" +
+                                   "3. Sandbox / Dry-Run: Simulates trades, virtual SL/TP/time-stops, and post-trade reflections without sending exchange orders until live orders are armed.",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+                item {
+                    TradingCard {
+                        Text("2. DUAL-GEAR ENGINE (GEAR 1 TREND + GEAR 2 CHOP)", color = WarningAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "1. Separate Training & Storage: Each coin trains and stores Gear 1 (directional trend/breakout/SMC on 15m-4h) and Gear 2 (range-box rejection, Keltner snapback & BB+RSI exhaustion fade on 5m/15m) side-by-side (gear2_model) inside UNIFIED_PORTFOLIO_MASTER.json.\n" +
+                                   "2. Automatic Live Regime Switching: When a coin has a trained gear2_model and live ADX enters chop (< 20.5 with 4H ADX < 25.0), live_bot.py automatically switches to Gear 2 [G2-5M/15M] using PostOnly maker entries, 1.65x ATR SL, 0.88-1.15R TP, and a 2-hour stagnant time-stop; when trending (>= 20.5 ADX), it runs Gear 1.",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+                item {
+                    TradingCard {
+                        Text("3. ALL AIs & HOW THEY SELF-LEARN", color = EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "1. Primary XGBoost Long/Short Classifiers: Trained per coin & timeframe on 18 technical/volatility/momentum/VWAP features (60% train / 40% out-of-sample split) with 2x fee stress checks and walk-forward validation.\n" +
+                                   "2. Meta-Labeler (Secondary Trade Quality Model): Scores setup probability P(TP1 before SL) using raw model probability, margin, ADX, NATR, VWAP deviation, OI delta, and L/S skew.\n" +
+                                   "3. Agentic AI Copilot & Regime Planner: Ranks coins/strategies, detects feature drift, enforces 72h return correlation & sector caps, quarantines unsupported symbols, and auto-promotes qualifying winners.\n" +
+                                   "4. Layer 1 Local Human Price-Action Brain ($0 Offline Gatekeeper): Evaluates candle structure, liquidity-trap wicks (>=46%), S/R walls, stop-hunt sweeps, volume climax, and G1 anti-chase/counter-spike/high-ADX chop rules (inverted for G2 chop). Learns via G1/G2 rule buckets, tag weights, Bayesian session/coin buckets, conformal thresholds, and a failure playbook.\n" +
+                                   "5. Gemini Shadow-Compare & Strategy Discovery: Runs in shadow mode (never blocking orders directly) with G1 vs G2 chop-aware prompts, logging agreements/disagreements to promote recurring patterns into Layer 1 rules and discovering/pruning candidate strategies.",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+                item {
+                    TradingCard {
+                        Text("4. EVERY SCREEN & SETTINGS OPTION EXPLAINED", color = EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "1. Home / Dashboard: Shows account balance, engine status, live radar signals, active positions, and Run Agentic AI Now.\n" +
+                                   "2. Strategies: Lists PAPER/LIVE strategies (35 built-in + Gemini + manually added), toggles active strategies, adds online catalog strategies, and manages coins.\n" +
+                                   "3. Reports: Shows Weekly, Monthly, Yearly & Overall performance, win rate, profit factor, drawdown, and per-coin attribution with scheduled/manual resets.\n" +
+                                   "4. Error Log: Displays recent order rejections, trade blocks, API errors, and scan diagnostics.\n" +
+                                   "5. Settings -> API Settings: Configures Bybit Mainnet/Demo/Testnet endpoint and API Key/Secret.\n" +
+                                   "6. Settings -> ML Model Settings: Compares Paper vs Live metrics, promotes individual coins or full models, and removes coins.\n" +
+                                   "7. Settings -> Automation & Agentic AI: Toggles AI Mode, triggers AI planning/discovery, and views agentic status.\n" +
+                                   "8. Settings -> Layer 1 vs Gemini AI: Toggles Gemini Shadow-Compare, saves Gemini API key, and reviews disagreements & Layer 1 improvement tips.\n" +
+                                   "9. Settings -> GitHub Settings: Connects private repo/branch and syncs all 5 AI & Bot modules (paper_bot.py, live_bot.py, ai_regime_copilot.py, dynamic_bot_runner.py & radar_engine.py).\n" +
+                                   "10. Settings -> Google Drive Sync: Configures dual local + Google Drive backup and auto-sync for reports, ML models & state.\n" +
+                                   "11. Settings -> Portfolio & Position Caps: Sets max open positions, risk % per trade, leverage, and stop-loss rules.\n" +
+                                   "12. Settings -> Multi-Timeframe & Trend Guards: Configures 4H MTF alignment mode (OFF/SOFT/STRICT) and BTC 4H macro guard.\n" +
+                                   "13. Settings -> Bot Logs: Toggles activity logging and inspects real-time scan/execution logs.",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
                     }
                 }
             }

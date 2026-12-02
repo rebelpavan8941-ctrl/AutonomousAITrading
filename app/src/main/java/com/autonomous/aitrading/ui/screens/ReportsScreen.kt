@@ -33,17 +33,23 @@ fun ReportsScreen(
     onResetReport: (AccountMode, String) -> Unit
 ) {
     val isLive = true
-    val accountCoins = uiState.attributions.filter {
-        it.account == AccountMode.LIVE &&
-            it.timeframe.equals(uiState.selectedTimeframe, ignoreCase = true) &&
-            it.trades > 0
+    val isSimulatedMode = !uiState.liveState.liveOrdersArmed
+    val accountCoins by remember(uiState.attributions, uiState.selectedTimeframe, isSimulatedMode) {
+        derivedStateOf {
+            uiState.attributions.filter {
+                it.account == AccountMode.LIVE &&
+                    it.isSimulated == isSimulatedMode &&
+                    it.timeframe.equals(uiState.selectedTimeframe, ignoreCase = true) &&
+                    it.trades > 0
+            }
+        }
     }
     var showResetDialog by remember { mutableStateOf(false) }
 
     val netPnl = accountCoins.sumOf { it.realizedPnl }
     val totalTrades = accountCoins.sumOf { it.trades }
-    val avgWinRate = if (accountCoins.isNotEmpty()) {
-        accountCoins.sumOf { it.winRatePct } / accountCoins.size
+    val avgWinRate = if (totalTrades > 0) {
+        accountCoins.sumOf { it.winRatePct * it.trades } / totalTrades
     } else {
         0.0
     }
@@ -58,7 +64,7 @@ fun ReportsScreen(
         else -> 0.0
     }
     val maxDdPct = if (baseEquity > 0.0 && grossLoss > 0.0) -(grossLoss / baseEquity) * 100.0 else 0.0
-    val qualifiedCount = accountCoins.count { it.qualifiedForLive }
+    val qualifiedCount = if (isLive) accountCoins.size else accountCoins.count { it.qualifiedForLive }
 
     if (showResetDialog) {
         AlertDialog(
@@ -115,15 +121,15 @@ fun ReportsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Performance Reports", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            text = if (isLive) "Live Account Execution Attribution" else "Paper Account Simulation Attribution",
+                            text = if (isSimulatedMode) "Simulated Mode Execution Attribution" else "Live Account Execution Attribution",
                             color = TextSecondary,
                             fontSize = 13.sp
                         )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     StatusBadge(
-                        text = AccountMode.LIVE.label,
-                        color = if (isLive) AlertRed else EmeraldAccent
+                        text = if (isSimulatedMode) "SIMULATED" else AccountMode.LIVE.label,
+                        color = if (isSimulatedMode) WarningAmber else AlertRed
                     )
                 }
 
@@ -145,7 +151,7 @@ fun ReportsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${AccountMode.LIVE.label} SUMMARY (${uiState.selectedTimeframe.uppercase()})",
+                        text = "${if (isSimulatedMode) "SIMULATED" else AccountMode.LIVE.label} SUMMARY (${uiState.selectedTimeframe.uppercase()})",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -242,7 +248,7 @@ fun ReportsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${AccountMode.LIVE.label} PER-COIN ATTRIBUTION",
+                        text = "${if (isSimulatedMode) "SIMULATED" else AccountMode.LIVE.label} PER-COIN ATTRIBUTION",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -255,7 +261,7 @@ fun ReportsScreen(
 
                 if (accountCoins.isEmpty()) {
                     Text(
-                        text = "No ${uiState.selectedTimeframe.lowercase()} trades recorded for ${AccountMode.LIVE.label} yet.",
+                        text = "No ${uiState.selectedTimeframe.lowercase()} ${if (isSimulatedMode) "simulated" else "live"} trades recorded yet.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -277,14 +283,14 @@ fun ReportsScreen(
                                 ) {
                                     Text(coin.symbol, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                     StatusBadge(
-                                        text = if (isLive) {
+                                        text = if (coin.isSimulated || isSimulatedMode) {
+                                            "SIMULATED"
+                                        } else if (isLive) {
                                             "LIVE ACTIVE"
-                                        } else if (coin.qualifiedForLive) {
-                                            "LIVE QUALIFIED"
                                         } else {
                                             "PAPER INCUBATION"
                                         },
-                                        color = if (coin.qualifiedForLive) EmeraldAccent else WarningAmber
+                                        color = if (coin.isSimulated || isSimulatedMode) WarningAmber else EmeraldAccent
                                     )
                                 }
                                 Text(

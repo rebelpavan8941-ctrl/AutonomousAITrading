@@ -1,11 +1,12 @@
 package com.autonomous.aitrading.sync
 
-import android.accounts.AccountManager
 import android.content.Context
 import android.content.Intent
+import com.autonomous.aitrading.model.GoogleDriveConfigUi
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -22,21 +23,60 @@ import java.net.URLEncoder
 
 class GoogleDriveSyncManager(private val context: Context) {
 
+    companion object {
+        const val APP_PACKAGE_NAME = "com.autonomous.aitrading"
+        const val SIGNING_SHA1 = "C4:90:94:82:AC:CE:6B:16:D7:35:7D:77:72:FA:FD:76:7C:38:AD:3F"
+    }
+
     private val httpClient = OkHttpClient()
     private val driveFileScope = Scope("https://www.googleapis.com/auth/drive.file")
     private val prefs = context.getSharedPreferences("autonomous_bot_prefs", Context.MODE_PRIVATE)
 
     fun saveConnectedAccount(email: String, token: String = "") {
+        val validConnection = email.isNotBlank() && token.isNotBlank()
         prefs.edit()
-            .putString("gdrive_connected_email", email)
-            .putBoolean("gdrive_is_connected", email.isNotBlank())
-            .putString("gdrive_access_token", token)
+            .putString("gdrive_connected_email", if (validConnection) email else "")
+            .putBoolean("gdrive_is_connected", validConnection)
+            .putString("gdrive_access_token", if (validConnection) token else "")
             .apply()
     }
 
+    fun saveConfig(cfg: GoogleDriveConfigUi) {
+        prefs.edit()
+            .putString("gdrive_connected_email", cfg.connectedEmail)
+            .putBoolean("gdrive_is_connected", cfg.isConnected)
+            .putBoolean("gdrive_auto_sync", cfg.autoSyncEnabled)
+            .putBoolean("gdrive_sync_reports", cfg.syncReports)
+            .putBoolean("gdrive_sync_ml_models", cfg.syncMlModels)
+            .putBoolean("gdrive_sync_app_data", cfg.syncAppData)
+            .putString("gdrive_last_status", cfg.lastSyncStatus)
+            .apply()
+    }
+
+    fun loadConfig(): GoogleDriveConfigUi {
+        val savedTok = getSavedAccessToken()
+        val connected = prefs.getBoolean("gdrive_is_connected", false) && savedTok.isNotBlank()
+        val email = if (connected) (prefs.getString("gdrive_connected_email", "Google Drive Authorized") ?: "Google Drive Authorized") else ""
+        val defaultStatus = if (connected) {
+            "Connected ($email) \u2022 Dual Local + Drive Sync Active"
+        } else {
+            "Not connected \u2022 Sign in with Google to auto-sync"
+        }
+        return GoogleDriveConfigUi(
+            connectedEmail = email,
+            isConnected = connected,
+            autoSyncEnabled = prefs.getBoolean("gdrive_auto_sync", true),
+            syncReports = prefs.getBoolean("gdrive_sync_reports", true),
+            syncMlModels = prefs.getBoolean("gdrive_sync_ml_models", true),
+            syncAppData = prefs.getBoolean("gdrive_sync_app_data", true),
+            lastSyncStatus = prefs.getString("gdrive_last_status", defaultStatus) ?: defaultStatus
+        )
+    }
+
     fun getSavedConnectedEmail(): String = prefs.getString("gdrive_connected_email", "") ?: ""
-    fun isSavedConnected(): Boolean = prefs.getBoolean("gdrive_is_connected", false)
+    fun isSavedConnected(): Boolean = prefs.getBoolean("gdrive_is_connected", false) && getSavedAccessToken().isNotBlank()
     fun getSavedAccessToken(): String = prefs.getString("gdrive_access_token", "") ?: ""
+    fun getSavedFolderId(): String = prefs.getString("gdrive_folder_id", "") ?: ""
 
     suspend fun requestDriveAuthorization(): AuthorizationResult {
         val authRequest = AuthorizationRequest.builder()
@@ -58,31 +98,73 @@ class GoogleDriveSyncManager(private val context: Context) {
         }
     }
 
+    suspend fun refreshAccessTokenSilently(): String {
+        return try {
+            val res = requestDriveAuthorization()
+            if (!res.hasResolution() && !res.accessToken.isNullOrBlank()) {
+                val fresh = res.accessToken!!
+                prefs.edit()
+                    .putString("gdrive_access_token", fresh)
+                    .putBoolean("gdrive_is_connected", true)
+                    .apply()
+                fresh
+            } else {
+                ""
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun formatAuthError(e: Throwable): String {
+        val apiCode = (e as? ApiException)?.statusCode
+        return if (apiCode == 10 || apiCode == 16 || e.message?.contains("10:") == true) {
+            "OAuth Client ID needed in Google Cloud Console for package $APP_PACKAGE_NAME & SHA-1 $SIGNING_SHA1"
+        } else {
+            e.localizedMessage ?: "Google Sign-In failed"
+        }
+    }
+
     fun extractAuthorizationFromIntent(data: Intent?): AuthorizationResult? {
         if (data == null) return null
         return try {
             Identity.getAuthorizationClient(context)
                 .getAuthorizationResultFromIntent(data)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastIntentAuthError = formatAuthError(e)
             null
         }
     }
 
-    @Suppress("DEPRECATION")
-    fun createGoogleAccountPickerIntent(): Intent {
-        return AccountManager.newChooseAccountIntent(
-            null,
-            null,
-            arrayOf("com.google"),
-            true,
-            "Select your Google account for Drive backup",
-            null,
-            null,
-            null
-        )
+    var lastIntentAuthError: String = ""
+
+    fun diagnoseCanceledAuthIntent(data: Intent?): String {
+        if (lastIntentAuthError.isNotBlank()) {
+            val err = lastIntentAuthError
+            lastIntentAuthError = ""
+            return err
+        }
+        if (data != null) {
+            try {
+                Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
+            } catch (e: Exception) {
+                return formatAuthError(e)
+            }
+        }
+        return "Google OAuth rejected after account selection (Code 10/16). In Google Cloud Console -> Credentials, add an Android OAuth Client ID for package $APP_PACKAGE_NAME & SHA-1 $SIGNING_SHA1, enable Google Drive API, and add your Gmail under OAuth Consent Screen -> Test Users."
     }
 
-    private fun getOrCreateAppFolderId(accessToken: String): String? {
+    private fun extractDriveApiError(rawBody: String?, code: Int, fallbackMsg: String): String {
+        if (!rawBody.isNullOrBlank()) {
+            try {
+                val msg = JSONObject(rawBody).optJSONObject("error")?.optString("message", "") ?: ""
+                if (msg.isNotBlank()) return "Drive HTTP $code: $msg"
+            } catch (_: Throwable) {}
+        }
+        return "Drive HTTP $code: $fallbackMsg"
+    }
+
+    private fun getOrCreateAppFolderId(accessToken: String): Pair<String?, String?> {
         val query = URLEncoder.encode(
             "name='AutonomousAITrading' and mimeType='application/vnd.google-apps.folder' and trashed=false",
             "UTF-8"
@@ -93,11 +175,18 @@ class GoogleDriveSyncManager(private val context: Context) {
             .get()
             .build()
         httpClient.newCall(searchReq).execute().use { resp ->
+            val bodyStr = resp.body?.string()
             if (resp.isSuccessful) {
-                val files = JSONObject(resp.body?.string() ?: "{}").optJSONArray("files")
+                val files = JSONObject(bodyStr ?: "{}").optJSONArray("files")
                 if (files != null && files.length() > 0) {
-                    return files.getJSONObject(0).optString("id")
+                    val fid = files.getJSONObject(0).optString("id")
+                    if (fid.isNotBlank()) {
+                        prefs.edit().putString("gdrive_folder_id", fid).apply()
+                        return Pair(fid, null)
+                    }
                 }
+            } else {
+                return Pair(null, extractDriveApiError(bodyStr, resp.code, resp.message))
             }
         }
 
@@ -112,16 +201,22 @@ class GoogleDriveSyncManager(private val context: Context) {
             .post(folderMeta.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         httpClient.newCall(createReq).execute().use { resp ->
+            val bodyStr = resp.body?.string()
             if (resp.isSuccessful) {
-                return JSONObject(resp.body?.string() ?: "{}").optString("id")
+                val fid = JSONObject(bodyStr ?: "{}").optString("id")
+                if (fid.isNotBlank()) {
+                    prefs.edit().putString("gdrive_folder_id", fid).apply()
+                    return Pair(fid, null)
+                }
+            } else {
+                return Pair(null, extractDriveApiError(bodyStr, resp.code, resp.message))
             }
         }
-        return null
+        return Pair(null, "Unable to create /AutonomousAITrading/ folder on Drive.")
     }
 
-    private fun findExistingFileId(accessToken: String, folderId: String?, fileName: String): String? {
-        val parentFilter = if (!folderId.isNullOrBlank()) " and '$folderId' in parents" else ""
-        val query = URLEncoder.encode("name='$fileName'$parentFilter and trashed=false", "UTF-8")
+    private fun findExistingFileId(accessToken: String, folderId: String, fileName: String): String? {
+        val query = URLEncoder.encode("name='$fileName' and '$folderId' in parents and trashed=false", "UTF-8")
         val req = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files?q=$query&fields=files(id)")
             .addHeader("Authorization", "Bearer $accessToken")
@@ -138,6 +233,52 @@ class GoogleDriveSyncManager(private val context: Context) {
         return null
     }
 
+    private fun uploadSingleFileWithToken(
+        token: String,
+        folderId: String,
+        fileName: String,
+        jsonContent: String
+    ): Pair<Int, String> {
+        val existingId = findExistingFileId(token, folderId, fileName)
+        val metadataJson = JSONObject().apply {
+            put("name", fileName)
+            put("mimeType", "application/json")
+            if (existingId.isNullOrBlank()) {
+                put("parents", JSONArray(listOf(folderId)))
+            }
+        }.toString()
+
+        val multipartBody = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("metadata", null, metadataJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .addFormDataPart("file", fileName, jsonContent.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val reqBuilder = Request.Builder()
+            .addHeader("Authorization", "Bearer $token")
+
+        val request = if (!existingId.isNullOrBlank()) {
+            reqBuilder
+                .url("https://www.googleapis.com/upload/drive/v3/files/$existingId?uploadType=multipart")
+                .patch(multipartBody)
+                .build()
+        } else {
+            reqBuilder
+                .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+                .post(multipartBody)
+                .build()
+        }
+
+        httpClient.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string()
+            return if (response.isSuccessful) {
+                Pair(response.code, "OK")
+            } else {
+                Pair(response.code, extractDriveApiError(bodyStr, response.code, response.message))
+            }
+        }
+    }
+
     suspend fun saveLocallyAndUploadToDrive(
         accessToken: String,
         subFolder: String,
@@ -149,49 +290,40 @@ class GoogleDriveSyncManager(private val context: Context) {
             val localFile = File(localDir, fileName)
             localFile.writeText(jsonContent, Charsets.UTF_8)
 
-            val effectiveToken = accessToken.ifBlank { getSavedAccessToken() }
+            var effectiveToken = accessToken.ifBlank { getSavedAccessToken() }.ifBlank { refreshAccessTokenSilently() }
             if (effectiveToken.isBlank()) {
-                return@withContext Result.failure(Exception("Google Drive authorization token missing. Tap Reconnect Google Account."))
+                return@withContext Result.failure(Exception("Google Drive not authorized yet. Tap 'Sign in with Google' to grant Drive access."))
             }
 
-            val folderId = getOrCreateAppFolderId(effectiveToken)
-            val existingId = findExistingFileId(effectiveToken, folderId, fileName)
-
-            val metadataJson = JSONObject().apply {
-                put("name", fileName)
-                put("mimeType", "application/json")
-                if (existingId.isNullOrBlank() && !folderId.isNullOrBlank()) {
-                    put("parents", JSONArray(listOf(folderId)))
+            var (folderId, folderErr) = getOrCreateAppFolderId(effectiveToken)
+            if (folderId.isNullOrBlank() && folderErr?.contains("401") == true) {
+                val refreshed = refreshAccessTokenSilently()
+                if (refreshed.isNotBlank()) {
+                    effectiveToken = refreshed
+                    val retryFolder = getOrCreateAppFolderId(effectiveToken)
+                    folderId = retryFolder.first
+                    folderErr = retryFolder.second
                 }
-            }.toString()
+            }
+            if (folderId.isNullOrBlank()) {
+                return@withContext Result.failure(Exception(folderErr ?: "Could not access /AutonomousAITrading/ folder on Drive."))
+            }
 
-            val multipartBody = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("metadata", null, metadataJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .addFormDataPart("file", fileName, jsonContent.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
+            var (code, msg) = uploadSingleFileWithToken(effectiveToken, folderId, fileName, jsonContent)
+            if (code == 401) {
+                val refreshed = refreshAccessTokenSilently()
+                if (refreshed.isNotBlank()) {
+                    effectiveToken = refreshed
+                    val retry = uploadSingleFileWithToken(effectiveToken, folderId, fileName, jsonContent)
+                    code = retry.first
+                    msg = retry.second
+                }
+            }
 
-            val reqBuilder = Request.Builder()
-                .addHeader("Authorization", "Bearer $effectiveToken")
-
-            val request = if (!existingId.isNullOrBlank()) {
-                reqBuilder
-                    .url("https://www.googleapis.com/upload/drive/v3/files/$existingId?uploadType=multipart")
-                    .patch(multipartBody)
-                    .build()
+            if (code in 200..299) {
+                Result.success("Saved locally & synced to Drive /AutonomousAITrading/")
             } else {
-                reqBuilder
-                    .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
-                    .post(multipartBody)
-                    .build()
-            }
-
-            httpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    Result.success("Saved locally & synced to Drive /AutonomousAITrading/")
-                } else {
-                    Result.failure(Exception("Drive API HTTP ${response.code}: ${response.message}"))
-                }
+                Result.failure(Exception(msg))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -221,9 +353,18 @@ class GoogleDriveSyncManager(private val context: Context) {
                 }
             }
             if (syncAppData) {
-                val paperCfg = File(context.filesDir, "bot_data/PAPER/paper_runtime_config.json")
-                if (paperCfg.exists()) {
-                    filesToUpload.add("paper_runtime_config.json" to paperCfg.readText())
+                val extraFiles = listOf(
+                    "LIVE_ai_copilot_memory.json" to File(context.filesDir, "bot_data/LIVE_ACCOUNT/ai_copilot_memory.json"),
+                    "PAPER_ai_adopted_strategies.json" to File(context.filesDir, "bot_data/PAPER/ai_adopted_strategies.json"),
+                    "LIVE_reports_history.json" to File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_reports_history.json"),
+                    "paper_runtime_config.json" to File(context.filesDir, "bot_data/PAPER/paper_runtime_config.json"),
+                    "paper_trained_results.json" to File(context.filesDir, "bot_data/PAPER/paper_trained_results.json"),
+                    "live_engine_state.json" to File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_engine_state.json")
+                )
+                for ((driveName, f) in extraFiles) {
+                    if (f.exists() && f.length() in 1L..8_000_000L) {
+                        filesToUpload.add(driveName to f.readText())
+                    }
                 }
             }
             if (filesToUpload.isEmpty()) {
@@ -236,7 +377,60 @@ class GoogleDriveSyncManager(private val context: Context) {
                 if (r.isFailure) return@withContext r
                 uploadedCount++
             }
-            Result.success("Uploaded $uploadedCount file(s) to Google Drive /AutonomousAITrading/")
+            prefs.edit().putLong("gdrive_last_sync_ms", System.currentTimeMillis()).apply()
+            Result.success("Uploaded $uploadedCount file(s) to Drive /AutonomousAITrading/")
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun restoreAllAppBackupsFromDrive(
+        accessToken: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val effectiveToken = accessToken.ifBlank { getSavedAccessToken() }.ifBlank { refreshAccessTokenSilently() }
+        if (effectiveToken.isBlank()) {
+            return@withContext Result.failure(Exception("Google Drive authorization token missing. Tap 'Sign in with Google'."))
+        }
+
+        try {
+            val (folderId, folderErr) = getOrCreateAppFolderId(effectiveToken)
+            if (folderId.isNullOrBlank()) {
+                return@withContext Result.failure(Exception(folderErr ?: "Could not locate /AutonomousAITrading/ folder on Google Drive."))
+            }
+
+            val fileTargets = listOf(
+                "PAPER_UNIFIED_PORTFOLIO_MASTER.json" to File(context.filesDir, "ml_models/PAPER/UNIFIED_PORTFOLIO_MASTER.json"),
+                "LIVE_UNIFIED_PORTFOLIO_MASTER.json" to File(context.filesDir, "ml_models/LIVE/UNIFIED_PORTFOLIO_MASTER.json"),
+                "LIVE_ai_copilot_memory.json" to File(context.filesDir, "bot_data/LIVE_ACCOUNT/ai_copilot_memory.json"),
+                "PAPER_ai_adopted_strategies.json" to File(context.filesDir, "bot_data/PAPER/ai_adopted_strategies.json"),
+                "LIVE_reports_history.json" to File(context.filesDir, "bot_data/LIVE_ACCOUNT/live_reports_history.json"),
+                "paper_runtime_config.json" to File(context.filesDir, "bot_data/PAPER/paper_runtime_config.json")
+            )
+
+            var restoredCount = 0
+            for ((driveName, localFile) in fileTargets) {
+                val fileId = findExistingFileId(effectiveToken, folderId, driveName) ?: continue
+                val dlReq = Request.Builder()
+                    .url("https://www.googleapis.com/drive/v3/files/$fileId?alt=media")
+                    .addHeader("Authorization", "Bearer $effectiveToken")
+                    .get()
+                    .build()
+                httpClient.newCall(dlReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val content = resp.body?.string().orEmpty()
+                        if (content.isNotBlank() && content.trimStart().startsWith("{")) {
+                            localFile.parentFile?.mkdirs()
+                            localFile.writeText(content, Charsets.UTF_8)
+                            restoredCount++
+                        }
+                    }
+                }
+            }
+            if (restoredCount == 0) {
+                Result.failure(Exception("No backup files found in Google Drive /AutonomousAITrading/."))
+            } else {
+                Result.success("Restored $restoredCount backup file(s) from Google Drive.")
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }

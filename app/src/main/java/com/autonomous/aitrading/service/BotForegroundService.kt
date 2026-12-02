@@ -26,10 +26,13 @@ class BotForegroundService : Service() {
     private var loopJob: Job? = null
     private var activeMode: AccountMode = AccountMode.LIVE
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var wakeSignal: CompletableDeferred<Unit>? = null
 
     companion object {
+        @Volatile
+        var lastNetworkSwitchMs: Long = 0L
         private const val CHANNEL_ID = "autonomous_ai_trading_channel"
         private const val NOTIFICATION_ID = 9991
 
@@ -135,6 +138,10 @@ class BotForegroundService : Service() {
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                lastNetworkSwitchMs = System.currentTimeMillis()
+                try {
+                    com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(applicationContext).onNetworkInterfaceChanged()
+                } catch (_: Throwable) {}
                 val wasDisconnected = !_isNetworkConnected.value
                 _isNetworkConnected.value = true
                 if (wasDisconnected) {
@@ -149,6 +156,10 @@ class BotForegroundService : Service() {
             }
 
             override fun onLost(network: Network) {
+                lastNetworkSwitchMs = System.currentTimeMillis()
+                try {
+                    com.autonomous.aitrading.bridge.BotRuntimeBridge.getInstance(applicationContext).onNetworkInterfaceChanged()
+                } catch (_: Throwable) {}
                 serviceScope.launch {
                     delay(1200L) // Brief debounce for Wi-Fi <-> Mobile Data handover
                     if (!hasActiveInternet()) {
@@ -168,11 +179,32 @@ class BotForegroundService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun acquireLowLatencyWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) return
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "AutonomousAITrading::LowLatencyWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Throwable) {}
+    }
+
     private fun releaseWakeLock() {
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {}
         wakeLock = null
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {}
+        wifiLock = null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -314,6 +346,7 @@ class BotForegroundService : Service() {
                             body = aiChangeMsg
                         )
                     }
+                    acquireLowLatencyWifiLock()
                     tickWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutonomousAITrading::TickLock").apply {
                         acquire(12_000L)
                     }
@@ -385,8 +418,10 @@ class BotForegroundService : Service() {
                                         }
                                     }
 
+                                    val botPrefs = getSharedPreferences("autonomous_bot_prefs", Context.MODE_PRIVATE)
+                                    val blockedNotifsEnabled = botPrefs.getBoolean("blocked_trade_notifs_enabled", true)
                                     val blocks = stJson.optJSONArray("last_trade_blocks")
-                                    if (blocks != null && blocks.length() > 0) {
+                                    if (blockedNotifsEnabled && blocks != null && blocks.length() > 0) {
                                         val latestBlk = blocks.optString(blocks.length() - 1, "")
                                         val lastSent = alertPrefs.getLong("blk_${latestBlk.hashCode()}", 0L)
                                         if (latestBlk.isNotBlank() && (nowEpoch - lastSent) > 30 * 60_000L) {
@@ -419,18 +454,37 @@ class BotForegroundService : Service() {
                     try {
                         if (tickWakeLock?.isHeld == true) tickWakeLock.release()
                     } catch (_: Exception) {}
+                    try {
+                        wifiLock?.let { if (it.isHeld) it.release() }
+                    } catch (_: Exception) {}
                 }
 
+                val pmThermal = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val thermalLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) pmThermal.currentThermalStatus else 0
+                val thermalMultiplier = when {
+                    thermalLevel >= PowerManager.THERMAL_STATUS_SEVERE -> 2.5
+                    thermalLevel >= PowerManager.THERMAL_STATUS_MODERATE -> 1.6
+                    else -> 1.0
+                }
                 val hasOpenPos = (_latestTickResult.value?.optJSONArray("positions")?.length() ?: 0) > 0
                 val nowEpochMs = System.currentTimeMillis()
-                val msToCandleCloseBurst = (900_000L - (nowEpochMs % 900_000L)) + 3_000L
-                val baseIntervalMs = if (hasOpenPos) 45_000L else 120_000L
-                val sleepIntervalMs = minOf(baseIntervalMs, msToCandleCloseBurst).coerceAtLeast(5_000L)
+                val msToCandleCloseBurst = (300_000L - (nowEpochMs % 300_000L)) + 3_000L
+                val baseIntervalMs = ((if (hasOpenPos) 45_000L else 120_000L) * thermalMultiplier).toLong()
+                val sleepIntervalMs = if (thermalLevel >= PowerManager.THERMAL_STATUS_MODERATE) {
+                    baseIntervalMs
+                } else {
+                    minOf(baseIntervalMs, msToCandleCloseBurst).coerceAtLeast(5_000L)
+                }
                 val sleeper = CompletableDeferred<Unit>()
                 wakeSignal = sleeper
                 withTimeoutOrNull(sleepIntervalMs) { sleeper.await() }
             }
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        BotBackgroundWorker.schedulePeriodicFallback(applicationContext)
+        stopSelf()
     }
 
     override fun onDestroy() {

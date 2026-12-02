@@ -85,7 +85,7 @@ fun StrategiesScreen(
         if (liveKey.isBlank() || liveSecret.isBlank()) {
             throw IllegalStateException("Connect your Live Account API Key in Settings -> API Settings first.")
         }
-        val url = URL("https://api.bybit.com/v5/market/instruments-info?category=linear&limit=500")
+        val url = URL("https://api.bytick.com/v5/market/instruments-info?category=linear&limit=1000")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             setRequestProperty("X-BAPI-API-KEY", liveKey)
@@ -175,7 +175,7 @@ fun StrategiesScreen(
                     val tabs = if (isLive) {
                         listOf(0 to "Active ($activeCount)", 2 to "Coins")
                     } else if (isAiModeOn) {
-                        listOf(0 to "Active ($activeCount)", 2 to "AI Copilot")
+                        listOf(0 to "Active ($activeCount)", 2 to "Agentic AI")
                     } else {
                         listOf(0 to "Active ($activeCount)", 1 to "Add Strategy", 2 to "Coins")
                     }
@@ -266,7 +266,7 @@ fun StrategiesScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "AI COPILOT ACTIVE STRATEGIES",
+                                    text = "AGENTIC AI ACTIVE STRATEGIES",
                                     color = EmeraldAccent,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
@@ -274,7 +274,7 @@ fun StrategiesScreen(
                                 StatusBadge(text = "AUTO-SELECTED", color = EmeraldAccent)
                             }
                             Text(
-                                text = "AI Copilot automatically selects and tests the top strategies below across all selected Crypto & Forex pairs for Paper ML training:",
+                                text = "Agentic AI automatically ranks and tests the top strategies below across selected Crypto & Forex pairs during Paper ML training:",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -311,6 +311,22 @@ fun StrategiesScreen(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(text = "TF: ${strat.timeframe}", color = TextSecondary, fontSize = 11.sp)
+                                    if (strat.isGeminiAdded) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(EmeraldAccent.copy(alpha = 0.16f))
+                                                .border(1.dp, EmeraldAccent.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "GEMINI",
+                                                color = EmeraldAccent,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Switch(
@@ -464,30 +480,30 @@ fun StrategiesScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "AI COPILOT TRAINING & LIVE PROMOTION",
+                                text = "4-LAYER AGENTIC AI ARCHITECTURE",
                                 color = EmeraldAccent,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
-                            StatusBadge(text = "AUTONOMOUS", color = EmeraldAccent)
+                            StatusBadge(text = "4-LAYER AI", color = EmeraldAccent)
                         }
                         Text(
-                            text = "1. Autonomous Market Scan: Scans 940+ Bybit Crypto & Forex pairs every 4 hours, on 0-coin Live state, or on BTC 4H regime flips—selecting high-liquidity pairs automatically.",
+                            text = "Layer 1 \u2022 Quantitative XGBoost ML Engine: Trains dual Long/Short boosters across 135 days of 1H/4H market data, optimizing per-coin ATR Stop-Loss, Take-Profit, and Trailing Stop multipliers inside UNIFIED_PORTFOLIO_MASTER.json.",
                             color = TextPrimary,
                             fontSize = 11.sp
                         )
                         Text(
-                            text = "2. Paper ML Model Training: Trains each selected coin across all 31 strategies over 4.5 months of 1H/4H data and builds UNIFIED_PORTFOLIO_MASTER.json.",
+                            text = "Layer 2 \u2022 Human Price-Action Brain (Offline Gatekeeper): Inspects the last 12 candles before every trade?blocking ADX chop (<17.5), >=46% liquidity-trap wicks, nearby S/R walls (<0.90 ATR), and climax volume exhaustion with $0 API cost.",
                             color = TextSecondary,
                             fontSize = 11.sp
                         )
                         Text(
-                            text = "3. Live Account Promotion & Upgrades: Ranks trained coins by Net PnL, Profit Factor (>= 1.05), and Win Rate—promoting the top 4–5 coins to Live and upgrading existing Live coins only when the new Paper model achieves a higher score.",
+                            text = "Layer 3 \u2022 Agentic AI Supervisor & Self-Learning Memory: Scans 940+ pairs every 4h, audits weak Live coins, auto-tunes risk/MTF settings to BTC 4H regime shifts, and updates coin & session weights after every closed trade.",
                             color = TextSecondary,
                             fontSize = 11.sp
                         )
                         Text(
-                            text = "4. Live Bot Execution: The Live engine reads LIVE/UNIFIED_PORTFOLIO_MASTER.json, validates 1H/4H MTF signals, and auto-tunes MTF mode, max positions, and risk per trade.",
+                            text = "Layer 4 \u2022 Gemini LLM Strategy Researcher & Shadow Compare: Discovers new rule-based strategies, shadow-tests price action against Layer 1, and prepares Paper-vs-Live comparison reports so you approve every Live coin promotion.",
                             color = EmeraldAccent,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium

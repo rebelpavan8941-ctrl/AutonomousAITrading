@@ -1,4 +1,4 @@
-﻿package com.autonomous.aitrading.model
+package com.autonomous.aitrading.model
 
 enum class AccountMode(val label: String) {
     PAPER("PAPER"),
@@ -27,7 +27,8 @@ data class StrategyItemUi(
     val activeInLiveTrading: Boolean,
     val usedInMlTraining: Boolean,
     val winRatePct: Double,
-    val underperformingReason: String? = null
+    val underperformingReason: String? = null,
+    val isGeminiAdded: Boolean = false
 )
 
 data class OnlineStrategyCatalogItemUi(
@@ -113,7 +114,8 @@ data class OpenPositionUi(
     val qty: Double = 0.0,
     val margin: Double = 0.0,
     val stopLoss: Double = 0.0,
-    val takeProfit: Double = 0.0
+    val takeProfit: Double = 0.0,
+    val isSimulated: Boolean = false
 )
 
 data class MlSignalCandidateUi(
@@ -130,7 +132,8 @@ data class CoinAttributionUi(
     val trades: Int,
     val winRatePct: Double,
     val realizedPnl: Double,
-    val qualifiedForLive: Boolean
+    val qualifiedForLive: Boolean,
+    val isSimulated: Boolean = false
 )
 
 data class ErrorLogEntryUi(
@@ -173,6 +176,346 @@ data class AppUiState(
             activeInLiveTrading = true,
             usedInMlTraining = true,
             winRatePct = 0.0
+        ),
+        StrategyItemUi(
+            id = "trendline_retest_pro",
+            name = "Swing-Pivot Trendline Retest & Rejection",
+            timeframe = "1H + 4H",
+            description = "Code-defined quantitative strategy (1H + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "xrp_donchian_breakout",
+            name = "Donchian Breakout + Supertrend",
+            timeframe = "1H + 4H",
+            description = "Code-defined quantitative strategy (1H + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "donchian_turtle_v2",
+            name = "Donchian Channel Trend Breakout",
+            timeframe = "4H",
+            description = "Code-defined quantitative strategy (4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "btc_vol_surge_adx",
+            name = "Volume Surge & ADX Momentum",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "supertrend_adx_filter",
+            name = "Supertrend + ADX Regime Filter",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "bnb_ob_imbalance",
+            name = "Orderbook Imbalance & Spread Gate",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "link_bb_expansion",
+            name = "Bollinger Band Width Expansion",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "bb_keltner_squeeze",
+            name = "TTM Volatility Squeeze Release",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "eth_rsi_stoch_reversal",
+            name = "Stoch-RSI Mean Reversion",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "stoch_rsi_trend_dip",
+            name = "Stochastic RSI Oversold Trend Dip",
+            timeframe = "30M + 4H",
+            description = "Code-defined quantitative strategy (30M + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "sol_ema_ribbon_atr",
+            name = "Triple EMA Ribbon & ATR Trail",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "ema_ribbon_pullback",
+            name = "EMA 21/55 Dynamic Trend Pullback",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "ada_macd_hist_accel",
+            name = "MACD Histogram Acceleration",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "macd_hist_zero_cross",
+            name = "MACD Histogram Impulse + Zero Cross",
+            timeframe = "1H + 4H",
+            description = "Code-defined quantitative strategy (1H + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "doge_supertrend_scalp",
+            name = "Supertrend Volatility Scalp",
+            timeframe = "15M",
+            description = "Code-defined quantitative strategy (15M) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "avax_fib_ml_confluence",
+            name = "Fibonacci ML Confluence",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "near_vwap_profile",
+            name = "Session VWAP Deviation Bounce",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "vwap_reclaim_pro",
+            name = "Anchored VWAP Session Reclaim",
+            timeframe = "15M + 1H",
+            description = "Code-defined quantitative strategy (15M + 1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "cvd_orderflow_div",
+            name = "CVD Orderflow & Delta Absorption",
+            timeframe = "15M + 1H",
+            description = "Code-defined quantitative strategy (15M + 1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "funding_arb_mom",
+            name = "Funding Rate Squeeze & OI Surge",
+            timeframe = "1H + 4H",
+            description = "Code-defined quantitative strategy (1H + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "ict_fvg_retest",
+            name = "Smart Money FVG + Orderblock Retest",
+            timeframe = "1H + 4H",
+            description = "Code-defined quantitative strategy (1H + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "liq_sweep_reversal",
+            name = "Swing High/Low Liquidity Sweep",
+            timeframe = "30M + 1H",
+            description = "Code-defined quantitative strategy (30M + 1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "volume_profile_poc",
+            name = "Volume Profile POC & VAH/VAL Bounce",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "ichimoku_cloud_mtf",
+            name = "Ichimoku Kumo Twist + TK Cross",
+            timeframe = "1H + 4H",
+            description = "Code-defined quantitative strategy (1H + 4H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "london_ny_orb",
+            name = "London / NY Session Opening Range Breakout",
+            timeframe = "15M + 1H",
+            description = "Code-defined quantitative strategy (15M + 1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "parabolic_sar_trail",
+            name = "Parabolic SAR + Chaikin Money Flow",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "anchored_vwap_reclaim_v3",
+            name = "Anchored VWAP Session Reclaim Pro",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "ict_liquidity_sweep_ob",
+            name = "ICT Liquidity Sweep & Orderblock Retest",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "connors_rsi2_trend_pullback",
+            name = "RSI-2 Trend Pullback & EMA200 Filter",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "keltner_ttm_squeeze_pro",
+            name = "TTM Bollinger-Keltner Volatility Squeeze",
+            timeframe = "1H",
+            description = "Code-defined quantitative strategy (1H) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "cvd_orderflow_absorption",
+            name = "CVD Orderflow & Volume Surge Absorption",
+            timeframe = "15M",
+            description = "Code-defined quantitative strategy (15M) synced from paper_bot.py.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "g2_range_box_rejection",
+            name = "Range Box Boundary Rejection (5m/15m Chop)",
+            timeframe = "5M + 15M",
+            description = "Gear 2 low-ADX chop/range mean-reversion strategy for 5m/15m execution.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "g2_keltner_snapback",
+            name = "Keltner Channel Mean Reversion (5m/15m Chop)",
+            timeframe = "5M + 15M",
+            description = "Gear 2 low-ADX chop/range mean-reversion strategy for 5m/15m execution.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
+        ),
+        StrategyItemUi(
+            id = "g2_bb_rsi_exhaustion",
+            name = "BB Extreme + RSI Exhaustion Fade (5m/15m Chop)",
+            timeframe = "5M + 15M",
+            description = "Gear 2 low-ADX chop/range mean-reversion strategy for 5m/15m execution.",
+            enabledInPaper = true,
+            activeInLiveTrading = false,
+            usedInMlTraining = true,
+            winRatePct = 62.0
         )
     ),
     val onlineStrategyCatalog: List<OnlineStrategyCatalogItemUi> = listOf(
@@ -337,12 +680,17 @@ enum class MarketClass(val label: String) {
 
 fun classifySymbolMarket(symbol: String): MarketClass {
     val clean = symbol.trim().uppercase()
+    val compact = clean.replace("/", "").replace("-", "").replace("_", "")
+    val forexLinear = setOf("EURUSDUSDT", "GBPUSDUSDT", "USDJPYUSDT", "AUDUSDUSDT", "USDCADUSDT", "XAUUSDT", "XAGUSDT", "XAUTUSDT")
+    if (compact in forexLinear) {
+        return MarketClass.FOREX
+    }
     val forexBases = setOf("EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF")
     val parts = clean.split("/", "-", "_")
     if (parts.size >= 2 && parts[0] in forexBases && parts[1] in (forexBases + "USD")) {
         return MarketClass.FOREX
     }
-    if (clean.length == 6 && clean.take(3) in forexBases && clean.drop(3) in (forexBases + "USD")) {
+    if (compact.length == 6 && compact.take(3) in forexBases && compact.drop(3) in (forexBases + "USD")) {
         return MarketClass.FOREX
     }
     return MarketClass.CRYPTO

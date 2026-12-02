@@ -1,4 +1,5 @@
 package com.autonomous.aitrading.ui.screens
+import androidx.compose.animation.core.*
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -9,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -262,17 +264,20 @@ fun HomeScreen(
 
             var liveTopStatusPill by remember { androidx.compose.runtime.mutableStateOf("") }
             androidx.compose.runtime.LaunchedEffect(aiCtx) {
+                var lastPillModMs = 0L
                 while (true) {
                     try {
                         val summary = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                             val stFile = java.io.File(aiCtx.filesDir, "bot_data/LIVE_ACCOUNT/live_engine_state.json")
-                            if (stFile.exists()) {
-                                org.json.JSONObject(stFile.readText(Charsets.UTF_8)).optString("top_status_summary", "")
-                            } else ""
+                            if (!stFile.exists()) return@withContext ""
+                            val mod = stFile.lastModified()
+                            if (mod == lastPillModMs) return@withContext null
+                            lastPillModMs = mod
+                            org.json.JSONObject(stFile.readText(Charsets.UTF_8)).optString("top_status_summary", "")
                         }
-                        if (summary != liveTopStatusPill) liveTopStatusPill = summary
+                        if (summary != null && summary != liveTopStatusPill) liveTopStatusPill = summary
                     } catch (_: Throwable) {}
-                    kotlinx.coroutines.delay(15_000L)
+                    kotlinx.coroutines.delay(2_000L)
                 }
             }
             if (liveTopStatusPill.isNotBlank()) {
@@ -305,7 +310,7 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "AI COPILOT AUTO-PILOT",
+                        text = "AGENTIC AI AUTO-PILOT",
                         color = if (isAiOn) EmeraldAccent else WarningAmber,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -331,7 +336,7 @@ fun HomeScreen(
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        aiBridge.triggerAiCopilotNow("Manual Run AI Copilot triggered from Dashboard.")
+                        aiBridge.triggerAiCopilotNow("Manual Run Agentic AI triggered from Dashboard.")
                     },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -341,7 +346,7 @@ fun HomeScreen(
                     )
                 ) {
                     Text(
-                        text = "RUN AI COPILOT NOW (SCAN, TRAIN & SYNC LIVE)",
+                        text = "RUN AGENTIC AI NOW (SCAN, TRAIN & COMPARE)",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -675,13 +680,19 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        @Suppress("OPT_IN_USAGE")
                         Text(
-                            text = "Bybit LIVE EXCHANGE + 1h ML (${uiState.liveTrainedCoins.size} models, ${acct.leverage}x, max ${acct.maxOpenPositions} pos)",
+                            text = "Bybit LIVE \u2022 1h ML \u2022 ${uiState.liveTrainedCoins.size}M \u2022 ${acct.leverage}x \u2022 Max ${acct.maxOpenPositions} Pos",
                             color = TextPrimary,
                             fontSize = 12.sp,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    velocity = 36.dp
+                                ),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -931,7 +942,7 @@ fun HomeScreen(
 
                     if (activeList.isEmpty()) {
                         Text(
-                            text = "No active positions open on Bybit right now.",
+                            text = if (!acct.liveOrdersArmed) "No active simulated positions right now." else "No active positions open on Bybit right now.",
                             color = TextSecondary,
                             fontSize = 11.sp
                         )
@@ -953,12 +964,33 @@ fun HomeScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "${pos.symbol} • ${pos.side} (${pos.leverage}x)",
-                                        color = if (isPosLong) EmeraldAccent else AlertRed,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    Row(
+
+                                        verticalAlignment = Alignment.CenterVertically,
+
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+
+                                    ) {
+
+                                        Text(
+
+                                            text = "${pos.symbol} \u2022 ${pos.side} (${pos.leverage}x)",
+
+                                            color = if (isPosLong) EmeraldAccent else AlertRed,
+
+                                            fontSize = 12.sp,
+
+                                            fontWeight = FontWeight.Bold
+
+                                        )
+
+                                        if (pos.isSimulated) {
+
+                                            StatusBadge(text = "SIMULATED", color = WarningAmber)
+
+                                        }
+
+                                    }
                                     Text(
                                         text = String.format(Locale.US, "%+.4f USDT (%+.2f%%)", pos.unrealizedPnl, pos.unrealizedPnlPct),
                                         color = pnlColor,
@@ -1035,12 +1067,34 @@ fun HomeScreen(
                             }
                         }
 
-                        // Primary AI Copilot Speedometer Gauge for Top Signal
-                        val topSignal = uiState.mlRadarCandidates.maxByOrNull { it.confidencePct }
-                        val gaugePct = (topSignal?.confidencePct ?: 0).coerceIn(0, 100)
+                        // Primary Agentic AI Speedometer Gauge (Smooth Bike-Speedometer Physics + Tap-to-Inspect)
+                        var selectedRadarSym by remember { mutableStateOf<String?>(null) }
+                        val topSignal = uiState.mlRadarCandidates.firstOrNull { it.symbol == selectedRadarSym }
+                            ?: uiState.mlRadarCandidates.maxByOrNull { it.confidencePct }
+                        val targetPct = (topSignal?.confidencePct ?: 0).coerceIn(0, 100)
+                        val pulseTransition = androidx.compose.animation.core.rememberInfiniteTransition(label = "needleIdle")
+                        val idleFlutter by pulseTransition.animateFloat(
+                            initialValue = -0.45f,
+                            targetValue = 0.45f,
+                            animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                                animation = androidx.compose.animation.core.tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+                                repeatMode = androidx.compose.animation.core.RepeatMode.Reverse
+                            ),
+                            label = "needleFlutter"
+                        )
+                        val animatedGaugePct by androidx.compose.animation.core.animateFloatAsState(
+                            targetValue = targetPct.toFloat(),
+                            animationSpec = androidx.compose.animation.core.spring(
+                                dampingRatio = 0.72f,
+                                stiffness = 125f
+                            ),
+                            label = "speedometerSweep"
+                        )
+                        val needleDisplayPct = if (targetPct > 0) (animatedGaugePct + idleFlutter).coerceIn(0f, 100f) else 0f
+                        val gaugePct = animatedGaugePct.toInt().coerceIn(0, 100)
                         val gaugeColor = when {
-                            gaugePct >= 70 && (topSignal?.mtfAligned == true) -> EmeraldAccent
-                            gaugePct >= 55 -> WarningAmber
+                            targetPct >= 98 && (topSignal?.mtfAligned == true) -> EmeraldAccent
+                            targetPct >= 45 -> WarningAmber
                             else -> AlertRed
                         }
 
@@ -1080,7 +1134,7 @@ fun HomeScreen(
                                     drawArc(
                                         color = gaugeColor,
                                         startAngle = 180f,
-                                        sweepAngle = 180f * (gaugePct / 100f),
+                                        sweepAngle = 180f * (needleDisplayPct / 100f),
                                         useCenter = false,
                                         topLeft = topLeft,
                                         size = arcSize,
@@ -1092,7 +1146,7 @@ fun HomeScreen(
                                     // Speedometer needle
                                     val pivot = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height - 6.dp.toPx())
                                     val needleLen = (arcDiameter / 2f) - 10.dp.toPx()
-                                    val angleRad = Math.toRadians((180.0 + (180.0 * (gaugePct / 100.0))))
+                                    val angleRad = Math.toRadians((180.0 + (180.0 * (needleDisplayPct / 100.0))))
                                     val tip = androidx.compose.ui.geometry.Offset(
                                         x = pivot.x + (needleLen * kotlin.math.cos(angleRad)).toFloat(),
                                         y = pivot.y + (needleLen * kotlin.math.sin(angleRad)).toFloat()
@@ -1133,16 +1187,25 @@ fun HomeScreen(
 
                         // Individual Coin Mini-Speedometer Rows
                         uiState.mlRadarCandidates.forEach { signal ->
+                            val animRowPct by androidx.compose.animation.core.animateFloatAsState(
+                                targetValue = signal.confidencePct.coerceIn(0, 100).toFloat(),
+                                animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.75f, stiffness = 140f),
+                                label = "rowArc_${signal.symbol}"
+                            )
                             val rowColor = when {
-                                signal.mtfAligned && signal.confidencePct >= 70 -> EmeraldAccent
-                                signal.confidencePct >= 55 -> WarningAmber
-                                else -> TextMuted
+                                signal.mtfAligned && signal.confidencePct >= 98 -> EmeraldAccent
+                                signal.confidencePct >= 45 -> WarningAmber
+                                else -> AlertRed
                             }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(ElevatedSubSurface.copy(alpha = 0.65f))
+                                    .background(
+                                        if (topSignal?.symbol == signal.symbol) ElevatedSubSurface
+                                        else ElevatedSubSurface.copy(alpha = 0.60f)
+                                    )
+                                    .clickable { selectedRadarSym = signal.symbol }
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
@@ -1171,7 +1234,7 @@ fun HomeScreen(
                                         drawArc(
                                             color = rowColor,
                                             startAngle = 180f,
-                                            sweepAngle = 180f * (signal.confidencePct.coerceIn(0, 100) / 100f),
+                                            sweepAngle = 180f * (animRowPct / 100f),
                                             useCenter = false,
                                             topLeft = androidx.compose.ui.geometry.Offset(sw / 2f, sw / 2f),
                                             size = androidx.compose.ui.geometry.Size(d, d),
@@ -1186,8 +1249,8 @@ fun HomeScreen(
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            text = if (signal.mtfAligned) "4H ALIGNED" else "4H BLOCKED",
-                                            color = if (signal.mtfAligned) EmeraldAccent else TextMuted,
+                                            text = if (signal.mtfAligned && signal.confidencePct >= 98) "READY \u2022 98% \u2022 EXECUTING" else if (signal.mtfAligned) "4H ALIGNED \u2022 WAITING GATE" else "4H BLOCKED",
+                                            color = if (signal.mtfAligned && signal.confidencePct >= 98) EmeraldAccent else WarningAmber,
                                             fontSize = 9.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
